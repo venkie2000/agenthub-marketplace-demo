@@ -253,7 +253,7 @@ func main(){
   reply(w,404,map[string]string{"error":"route not found"})
  })
  mux.HandleFunc("/api/v1/services",func(w http.ResponseWriter,r *http.Request){
-  type Service struct{ID string `+"`"+`json:"id"`+"`"+`;Name string `+"`"+`json:"name"`+"`"+`;Repository string `+"`"+`json:"repository"`+"`"+`;Description string `+"`"+`json:"description"`+"`"+`;Owner string `+"`"+`json:"owner"`+"`"+`;Environment string `+"`"+`json:"environment"`+"`"+`;Dependencies []string `+"`"+`json:"dependencies"`+"`"+`;CreatedAt time.Time `+"`"+`json:"createdAt"`+"`"+`;UpdatedAt time.Time `+"`"+`json:"updatedAt"`+"`"+`}
+  type Service struct{ID string `json:"id"`;Name string `json:"name"`;Repository string `json:"repository"`;Description string `json:"description"`;Owner string `json:"owner"`;Environment string `json:"environment"`;Dependencies []string `json:"dependencies"`;CreatedAt time.Time `json:"createdAt"`;UpdatedAt time.Time `json:"updatedAt"`}
   if r.Method=="GET"{
    rows,e:=db.QueryContext(r.Context(),"SELECT id,name,repository,description,owner,environment,dependencies,created_at,updated_at FROM services ORDER BY name")
    if e!=nil{reply(w,500,map[string]string{"error":"could not load service catalogue"});return};defer rows.Close()
