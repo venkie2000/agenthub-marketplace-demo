@@ -21,6 +21,7 @@ conductor = None
 
 class RunRequest(BaseModel):
     task: str = Field(min_length=5, max_length=12000)
+    mode: str = Field(default="guide", pattern="^(just|guide|control)$")
 class ResumeRequest(BaseModel):
     thread_id: str
     approved: bool
@@ -41,6 +42,20 @@ def auth(authorization: str | None):
     if not secrets.compare_digest(supplied,API_KEY):
         raise HTTPException(status_code=401,detail="unauthorized")
 
+def classify_intent(task: str) -> dict[str, str]:
+    text = task.lower()
+    patterns = {
+        "incident": ["incident", "outage", "production issue", "service down", "root cause"],
+        "mr_review": ["merge request", "pull request", "mr review", "code review"],
+        "deployment_readiness": ["deployment readiness", "ready for production", "release readiness", "deploy to production"],
+        "pipeline_failure": ["pipeline failure", "failed pipeline", "ci failure", "build failure"],
+        "new_service": ["new microservice", "create a service", "scaffold service", "new service"],
+        "codebase_intelligence": ["understand this repository", "explain this codebase", "codebase", "repository architecture"],
+        "infrastructure_change": ["terraform", "infrastructure change", "provision", "helm upgrade"],
+    }
+    selected = next((name for name, terms in patterns.items() if any(term in text for term in terms)), "general_engineering")
+    return {"type": selected}
+
 async def get_agents():
     async with httpx.AsyncClient(timeout=20) as client:
         r=await client.get(f"{AGENTHUB_API}/api/v1/agents");r.raise_for_status()
@@ -48,12 +63,13 @@ async def get_agents():
 
 async def plan_node(state: State):
     agents=await get_agents()
+    intent=state.get("intent", {"type":"general_engineering"})
     catalog=[{"id":a["id"],"name":a["name"],"description":a.get("description",""),"version":a.get("version",1)} for a in agents]
     llm=ChatOpenAI(model=OPENAI_MODEL,temperature=0)
     prompt=("Select up to 5 relevant agents from this catalog. Never invent IDs. "
       "Return JSON only: {\"steps\":[{\"agent_id\":\"...\",\"reason\":\"...\"}]}. "
       "Only select agents that can provide useful evidence for the task.\n"
-      f"Task: {state['task']}\nCatalog: {json.dumps(catalog)}")
+      f"Workflow intent: {intent['type']}\nTask: {state['task']}\nCatalog: {json.dumps(catalog)}")
     response=await llm.ainvoke(prompt)
     content=response.content if isinstance(response.content,str) else str(response.content)
     try:
@@ -61,7 +77,7 @@ async def plan_node(state: State):
         valid={a["id"] for a in agents}
         plan=[x for x in parsed.get("steps",[]) if x.get("agent_id") in valid][:5]
     except Exception: plan=[]
-    return {"agents":agents,"plan":plan}
+    return {"agents":agents,"plan":plan,"intent":intent}
 
 async def approval_node(state: State):
     decision=interrupt({"type":"approval_required","message":"Review the proposed agent execution plan before running it.","task":state["task"],"plan":state.get("plan",[])})
@@ -163,12 +179,13 @@ async def run(req:RunRequest,authorization:str|None=Header(default=None)):
     thread_id=str(uuid.uuid4())
     config={"configurable":{"thread_id":thread_id}}
     try:
-        result=await conductor.ainvoke({"task":req.task,"results":[]},config=config)
+        intent=classify_intent(req.task)
+        result=await conductor.ainvoke({"task":req.task,"mode":req.mode,"intent":intent,"results":[]},config=config)
         pending=result.get("__interrupt__",[])
         if pending:
             value=pending[0].value if hasattr(pending[0],"value") else {}
-            return {"runtime":"langgraph","thread_id":thread_id,"status":"awaiting_approval","plan":value.get("plan",[]),"approval":value}
-        return {"runtime":"langgraph","thread_id":thread_id,"status":"completed","plan":result.get("plan",[]),"results":result.get("results",[]),"summary":result.get("summary","")}
+            return {"runtime":"langgraph","thread_id":thread_id,"status":"awaiting_approval","intent":intent,"mode":req.mode,"plan":value.get("plan",[]),"approval":value}
+        return {"runtime":"langgraph","thread_id":thread_id,"status":"completed","intent":intent,"mode":req.mode,"plan":result.get("plan",[]),"results":result.get("results",[]),"summary":result.get("summary","")}
     except Exception as exc:
         raise HTTPException(status_code=502,detail=f"conductor execution failed: {exc}")
 
