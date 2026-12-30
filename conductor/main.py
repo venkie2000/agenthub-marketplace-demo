@@ -202,17 +202,17 @@ async def stream(req:RunRequest,authorization:str|None=Header(default=None)):
     auth(authorization)
     async def events():
         thread_id=str(uuid.uuid4());config={"configurable":{"thread_id":thread_id}}
-        yield "event: started\\ndata: "+json.dumps({"thread_id":thread_id})+"\\n\\n"
+        yield "event: started\ndata: "+json.dumps({"thread_id":thread_id})+"\n\n"
         try:
             async for chunk in conductor.astream({"task":req.task,"results":[]},config=config,stream_mode="updates"):
-                yield "event: update\\ndata: "+json.dumps(chunk,default=str)+"\\n\\n"
+                yield "event: update\ndata: "+json.dumps(chunk,default=str)+"\n\n"
             snap=await conductor.aget_state(config)
             interrupts=snap.tasks[0].interrupts if snap.tasks else []
             if interrupts:
                 val=interrupts[0].value
-                yield "event: approval_required\\ndata: "+json.dumps({"thread_id":thread_id,"approval":val})+"\\n\\n"
+                yield "event: approval_required\ndata: "+json.dumps({"thread_id":thread_id,"approval":val})+"\n\n"
             else:
-                yield "event: completed\\ndata: "+json.dumps({"thread_id":thread_id,"state":snap.values},default=str)+"\\n\\n"
+                yield "event: completed\ndata: "+json.dumps({"thread_id":thread_id,"state":snap.values},default=str)+"\n\n"
         except Exception as exc:
-            yield "event: error\\ndata: "+json.dumps({"error":str(exc)})+"\\n\\n"
+            yield "event: error\ndata: "+json.dumps({"error":str(exc)})+"\n\n"
     return StreamingResponse(events(),media_type="text/event-stream")
