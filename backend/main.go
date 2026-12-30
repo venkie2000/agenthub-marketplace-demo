@@ -253,6 +253,20 @@ func main(){
   reply(w,404,map[string]string{"error":"route not found"})
  })
  mux.HandleFunc("/api/v1/executions",func(w http.ResponseWriter,r *http.Request){if r.Method!="GET"{reply(w,405,map[string]string{"error":"method not allowed"});return};rows,e:=db.Query(`SELECT id,agent_id,agent_name,version,status,output,started_at,duration_ms FROM executions ORDER BY started_at DESC LIMIT 200`);if e!=nil{reply(w,500,map[string]string{"error":e.Error()});return};defer rows.Close();out:=[]Execution{};for rows.Next(){var x Execution;if e=rows.Scan(&x.ID,&x.AgentID,&x.AgentName,&x.Version,&x.Status,&x.Output,&x.StartedAt,&x.DurationMs);e!=nil{reply(w,500,map[string]string{"error":e.Error()});return};out=append(out,x)};reply(w,200,map[string]any{"executions":out,"total":len(out)})})
+ mux.HandleFunc("/api/v1/conductor/status",func(w http.ResponseWriter,r *http.Request){
+  if r.Method!="GET"{reply(w,405,map[string]string{"error":"method not allowed"});return}
+  target:=strings.TrimRight(strings.TrimSpace(os.Getenv("CONDUCTOR_URL")),"/")
+  token:=strings.TrimSpace(os.Getenv("CONDUCTOR_API_KEY"))
+  if target==""||token==""{reply(w,200,map[string]any{"backend_key_configured":token!="","conductor_url_configured":target!="","credential_match":false,"message":"Backend configuration is incomplete."});return}
+  ctx,cancel:=context.WithTimeout(r.Context(),8*time.Second);defer cancel()
+  req,e:=http.NewRequestWithContext(ctx,http.MethodGet,target+"/auth-check",nil);if e!=nil{reply(w,500,map[string]string{"error":"could not create authentication check"});return}
+  req.Header.Set("Authorization","Bearer "+token)
+  resp,e:=(&http.Client{Timeout:8*time.Second}).Do(req);if e!=nil{reply(w,200,map[string]any{"backend_key_configured":true,"conductor_url_configured":true,"credential_match":false,"message":"Could not reach LangGraph authentication check."});return};defer resp.Body.Close()
+  matched:=resp.StatusCode==http.StatusOK
+  message:="Backend and LangGraph credentials match."
+  if !matched{message="LangGraph rejected the backend credential. Recheck both CONDUCTOR_API_KEY values and redeploy both services."}
+  reply(w,200,map[string]any{"backend_key_configured":true,"conductor_url_configured":true,"credential_match":matched,"message":message})
+ })
  mux.HandleFunc("/api/v1/conductor/",func(w http.ResponseWriter,r *http.Request){
   suffix:=strings.TrimPrefix(r.URL.Path,"/api/v1/conductor/")
   isRunLookup:=r.Method=="GET"&&strings.HasPrefix(suffix,"runs/")&&len(strings.TrimPrefix(suffix,"runs/"))>0
