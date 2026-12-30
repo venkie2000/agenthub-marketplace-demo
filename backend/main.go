@@ -78,7 +78,7 @@ func runOpenAI(ctx context.Context, task string) (string,error) {
  if resp.StatusCode<200||resp.StatusCode>=300 { if parsed.Error!=nil{return "",fmt.Errorf("OpenAI API error: %s",parsed.Error.Message)};return "",fmt.Errorf("OpenAI API returned HTTP %d",resp.StatusCode) }
  var out []string; for _,item:=range parsed.Output { if item.Type=="message" { for _,c:=range item.Content { if c.Type=="output_text"&&c.Text!="" {out=append(out,c.Text)} } } }
  if len(out)==0{return "",fmt.Errorf("OpenAI returned no text output")}
- return strings.Join(out,"\\n"),nil
+ return strings.Join(out,"\n"),nil
 }
 func runAgent(id string,in map[string]string)(string,error){
  switch id {
