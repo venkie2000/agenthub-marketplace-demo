@@ -105,10 +105,11 @@ async def health():
 
 @app.post("/run")
 async def run(req: RunRequest, authorization: str | None = Header(default=None)):
-    if API_KEY:
-        supplied = (authorization or "").removeprefix("Bearer ").strip()
-        if not secrets.compare_digest(supplied, API_KEY):
-            raise HTTPException(status_code=401, detail="unauthorized")
+    if not API_KEY:
+        raise HTTPException(status_code=503, detail="CONDUCTOR_API_KEY is not configured")
+    supplied = (authorization or "").removeprefix("Bearer ").strip()
+    if not secrets.compare_digest(supplied, API_KEY):
+        raise HTTPException(status_code=401, detail="unauthorized")
     try:
         result = await conductor.ainvoke({"task": req.task, "results": []})
         return {"runtime": "langgraph", "plan": result.get("plan", []),
