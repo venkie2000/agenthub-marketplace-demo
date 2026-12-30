@@ -136,7 +136,7 @@ func getAgent(id string)(Agent,error){var a Agent;var raw []byte;err:=db.QueryRo
 func main(){
  if err:=initDB();err!=nil{log.Fatalf("database initialization failed: %v",err)}
  mux:=http.NewServeMux()
- mux.HandleFunc("/api/v1/runtime/status",func(w http.ResponseWriter,r *http.Request){configured:=strings.TrimSpace(os.Getenv("OPENAI_API_KEY"))!="";model:=strings.TrimSpace(os.Getenv("OPENAI_MODEL"));if model==""{model="gpt-6.3-astra"};write(w,200,map[string]any{"runtime":"openai-responses","provider":"openai","configured":configured,"model":model,"toolsEnabled":false})})
+ mux.HandleFunc("/api/v1/runtime/status",func(w http.ResponseWriter,r *http.Request){configured:=strings.TrimSpace(os.Getenv("OPENAI_API_KEY"))!="";model:=strings.TrimSpace(os.Getenv("OPENAI_MODEL"));if model==""{model="gpt-6.3-astra"};write(w,200,map[string]any{"runtime":"openai-responses","provider":"openai","configured":configured,"model":model,"toolsEnabled":true,"availableTools":[]string{"check_public_url"}})})
  mux.HandleFunc("/healthz",func(w http.ResponseWriter,r *http.Request){ctx,cancel:=context.WithTimeout(r.Context(),2*time.Second);defer cancel();if err:=db.PingContext(ctx);err!=nil{write(w,503,map[string]string{"status":"error","database":"unavailable"});return};write(w,200,map[string]string{"status":"ok","service":"agenthub-api","database":"connected"})})
  mux.HandleFunc("/api/v1/agents",func(w http.ResponseWriter,r *http.Request){
   switch r.Method{
