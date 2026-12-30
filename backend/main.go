@@ -54,6 +54,7 @@ func initDB() error {
  `CREATE TABLE IF NOT EXISTS agent_versions(agent_id TEXT NOT NULL,version INTEGER NOT NULL,config JSONB NOT NULL,created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),PRIMARY KEY(agent_id,version))`,
  `CREATE TABLE IF NOT EXISTS executions(id TEXT PRIMARY KEY,agent_id TEXT NOT NULL,agent_name TEXT NOT NULL,version INTEGER NOT NULL DEFAULT 1,status TEXT NOT NULL,output TEXT NOT NULL DEFAULT '',started_at TIMESTAMPTZ NOT NULL,duration_ms INTEGER NOT NULL DEFAULT 0)`,
  `ALTER TABLE executions ADD COLUMN IF NOT EXISTS version INTEGER NOT NULL DEFAULT 1`,
+ `CREATE TABLE IF NOT EXISTS adlc_initiatives(id TEXT PRIMARY KEY,data JSONB NOT NULL,created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW())`,
  }
  for _,q:=range stmts{if _,e=db.ExecContext(ctx,q);e!=nil{return e}}
  seeds:=[]Agent{
@@ -97,8 +98,7 @@ func runAgent(a Agent,in map[string]string)(string,error){
   var v any;if e:=json.Unmarshal([]byte(in["text"]),&v);e!=nil{return "",fmt.Errorf("invalid JSON: %v",e)};b,e:=json.MarshalIndent(v,"","  ");return "Valid JSON ✓\n\n"+string(b),e
  case "agent-log-analyzer":
   lines:=strings.Split(in["text"],"\n");errors,warnings:=0,0;examples:=[]string{};for _,l:=range lines{x:=strings.ToLower(l);if strings.Contains(x,"error")||strings.Contains(x,"fatal")||strings.Contains(x,"panic"){errors++;if len(examples)<5{examples=append(examples,l)}}else if strings.Contains(x,"warn"){warnings++}};return fmt.Sprintf("Lines: %d\nErrors/fatals: %d\nWarnings: %d\n\n%s",len(lines),errors,warnings,strings.Join(examples,"\n")),nil
- case "agent-url-health":
-  u:=strings.TrimSpace(in["url"]);if !strings.HasPrefix(u,"https://")&&!strings.HasPrefix(u,"http://"){return "",fmt.Errorf("enter a valid public http(s) URL")};start:=time.Now();req,e:=http.NewRequest("GET",u,nil);if e!=nil{return "",e};resp,e:=(&http.Client{Timeout:8*time.Second}).Do(req);if e!=nil{return "",e};defer resp.Body.Close();_,_=io.Copy(io.Discard,io.LimitReader(resp.Body,2048));return fmt.Sprintf("URL: %s\nHTTP: %s\nLatency: %d ms",u,resp.Status,time.Since(start).Milliseconds()),nil
+ case "agent-url-health":  u:=strings.TrimSpace(in["url"]);if !strings.HasPrefix(u,"https://")&&!strings.HasPrefix(u,"http://"){return "",fmt.Errorf("enter a valid public http(s) URL")};start:=time.Now();req,e:=http.NewRequest("GET",u,nil);if e!=nil{return "",e};resp,e:=(&http.Client{Timeout:8*time.Second}).Do(req);if e!=nil{return "",e};defer resp.Body.Close();_,_=io.Copy(io.Discard,io.LimitReader(resp.Body,2048));return fmt.Sprintf("URL: %s\nHTTP: %s\nLatency: %d ms",u,resp.Status,time.Since(start).Milliseconds()),nil
  case "agent-deployment-readiness":
   return "Configure APP_HEALTH_URL, POSTGRES_ADDR and REDIS_ADDR on the backend service to enable dependency checks.",nil
  default:
@@ -197,8 +197,7 @@ func mcpHandler(w http.ResponseWriter, r *http.Request) {
      },
      "required": []string{"task"},
     },
-   })
-  }
+   })  }
   mcpResult(w, req.ID, map[string]any{"tools": tools})
  case "tools/call":
   var p struct {
@@ -251,6 +250,24 @@ func main(){
   if len(p)==2&&p[1]=="publish"&&r.Method=="POST"{res,e:=db.Exec(`UPDATE agents SET status='published' WHERE id=$1`,agentID);if e!=nil{reply(w,500,map[string]string{"error":e.Error()});return};n,_:=res.RowsAffected();if n==0{reply(w,404,map[string]string{"error":"agent not found"});return};a,_:=getAgent(agentID);reply(w,200,a);return}
   if len(p)>=2&&p[len(p)-1]=="execute"&&r.Method=="POST"{a,e:=getAgent(agentID);if e!=nil{reply(w,404,map[string]string{"error":"agent not found"});return};if len(p)==4&&p[1]=="versions"{var n int;if _,e=fmt.Sscanf(p[2],"%d",&n);e!=nil{reply(w,400,map[string]string{"error":"invalid version"});return};a,e=getVersion(agentID,n);if e!=nil{reply(w,404,map[string]string{"error":"version not found"});return}};var in map[string]string;if e=json.NewDecoder(r.Body).Decode(&in);e!=nil&&e!=io.EOF{reply(w,400,map[string]string{"error":"invalid request body"});return};start:=time.Now();output,runErr:=runAgent(a,in);status:="completed";if runErr!=nil{status="failed";output=runErr.Error()};ex:=Execution{ID:id(),AgentID:agentID,AgentName:a.Name,Version:a.Version,Status:status,Output:output,StartedAt:start,DurationMs:int(time.Since(start).Milliseconds())};_,e=db.Exec(`INSERT INTO executions(id,agent_id,agent_name,version,status,output,started_at,duration_ms) VALUES($1,$2,$3,$4,$5,$6,$7,$8)`,ex.ID,ex.AgentID,ex.AgentName,ex.Version,ex.Status,ex.Output,ex.StartedAt,ex.DurationMs);if e!=nil{reply(w,500,map[string]string{"error":"could not save execution"});return};code:=201;if runErr!=nil{code=422};reply(w,code,ex);return}
   reply(w,404,map[string]string{"error":"route not found"})
+ })
+ mux.HandleFunc("/api/v1/initiatives",func(w http.ResponseWriter,r *http.Request){
+  if r.Method!="GET"{reply(w,405,map[string]string{"error":"method not allowed"});return}
+  rows,e:=db.Query(`SELECT data FROM adlc_initiatives ORDER BY updated_at DESC`);if e!=nil{reply(w,500,map[string]string{"error":"could not load initiatives"});return};defer rows.Close()
+  out:=[]json.RawMessage{};for rows.Next(){var raw []byte;if e=rows.Scan(&raw);e!=nil{reply(w,500,map[string]string{"error":"could not read initiatives"});return};out=append(out,json.RawMessage(raw))}
+  if e=rows.Err();e!=nil{reply(w,500,map[string]string{"error":"could not read initiatives"});return};reply(w,200,map[string]any{"initiatives":out,"total":len(out)})
+ })
+ mux.HandleFunc("/api/v1/initiatives/sync",func(w http.ResponseWriter,r *http.Request){
+  if r.Method!="POST"{reply(w,405,map[string]string{"error":"method not allowed"});return}
+  r.Body=http.MaxBytesReader(w,r.Body,2<<20)
+  var body struct{Initiatives []json.RawMessage `json:"initiatives"`}
+  if e:=json.NewDecoder(r.Body).Decode(&body);e!=nil{reply(w,400,map[string]string{"error":"invalid initiatives payload"});return}
+  if len(body.Initiatives)>500{reply(w,400,map[string]string{"error":"maximum 500 initiatives"});return}
+  tx,e:=db.BeginTx(r.Context(),nil);if e!=nil{reply(w,500,map[string]string{"error":"could not start sync"});return};defer tx.Rollback()
+  for _,raw:=range body.Initiatives{var item struct{ID string `json:"id"`;Name string `json:"name"`};if e=json.Unmarshal(raw,&item);e!=nil||strings.TrimSpace(item.ID)==""||strings.TrimSpace(item.Name)==""{reply(w,400,map[string]string{"error":"each initiative requires id and name"});return}
+   if _,e=tx.ExecContext(r.Context(),`INSERT INTO adlc_initiatives(id,data) VALUES($1,$2) ON CONFLICT(id) DO UPDATE SET data=EXCLUDED.data,updated_at=NOW()`,item.ID,raw);e!=nil{reply(w,500,map[string]string{"error":"could not persist initiatives"});return}
+  }
+  if e=tx.Commit();e!=nil{reply(w,500,map[string]string{"error":"could not commit initiatives"});return};reply(w,200,map[string]any{"saved":len(body.Initiatives)})
  })
  mux.HandleFunc("/api/v1/executions",func(w http.ResponseWriter,r *http.Request){if r.Method!="GET"{reply(w,405,map[string]string{"error":"method not allowed"});return};rows,e:=db.Query(`SELECT id,agent_id,agent_name,version,status,output,started_at,duration_ms FROM executions ORDER BY started_at DESC LIMIT 200`);if e!=nil{reply(w,500,map[string]string{"error":e.Error()});return};defer rows.Close();out:=[]Execution{};for rows.Next(){var x Execution;if e=rows.Scan(&x.ID,&x.AgentID,&x.AgentName,&x.Version,&x.Status,&x.Output,&x.StartedAt,&x.DurationMs);e!=nil{reply(w,500,map[string]string{"error":e.Error()});return};out=append(out,x)};reply(w,200,map[string]any{"executions":out,"total":len(out)})})
  mux.HandleFunc("/api/v1/conductor/status",func(w http.ResponseWriter,r *http.Request){
