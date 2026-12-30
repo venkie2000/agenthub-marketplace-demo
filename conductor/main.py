@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field
 from langgraph.graph import StateGraph, END
 from langgraph.types import interrupt, Command
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langchain_openai import ChatOpenAI
 
 AGENTHUB_API = os.getenv("AGENTHUB_API", "https://agenthub-api-gaiw.onrender.com").rstrip("/")
@@ -15,6 +16,7 @@ API_KEY = os.getenv("CONDUCTOR_API_KEY", "")
 CHECKPOINT_PATH = os.getenv("CHECKPOINT_PATH", "/tmp/agenthub-conductor.sqlite")
 app = FastAPI(title="AgentHub LangGraph Conductor", version="0.2.0")
 checkpointer = None
+checkpointer_context = None
 conductor = None
 
 class RunRequest(BaseModel):
@@ -107,14 +109,29 @@ def build_graph():
 
 @app.on_event("startup")
 async def startup():
-    global checkpointer,conductor
-    checkpointer=AsyncSqliteSaver.from_conn_string(CHECKPOINT_PATH)
-    await checkpointer.setup()
+    global checkpointer,checkpointer_context,conductor
+    database_url=os.getenv("CONDUCTOR_DATABASE_URL","").strip()
+    if database_url:
+        checkpointer_context=AsyncPostgresSaver.from_conn_string(database_url)
+        checkpointer=await checkpointer_context.__aenter__()
+        await checkpointer.setup()
+        checkpoint_backend="postgres"
+    else:
+        checkpointer_context=AsyncSqliteSaver.from_conn_string(CHECKPOINT_PATH)
+        checkpointer=await checkpointer_context.__aenter__()
+        await checkpointer.setup()
+        checkpoint_backend="sqlite"
     conductor=build_graph()
+    app.state.checkpoint_backend=checkpoint_backend
+
+@app.on_event("shutdown")
+async def shutdown():
+    if checkpointer_context is not None:
+        await checkpointer_context.__aexit__(None,None,None)
 
 @app.get("/healthz")
 async def health():
-    return {"status":"ok","runtime":"langgraph","checkpoint":"sqlite","parallel_agent_execution":True,"approval_gate":True}
+    return {"status":"ok","runtime":"langgraph","checkpoint":getattr(app.state,"checkpoint_backend","unknown"),"parallel_agent_execution":True,"approval_gate":True}
 
 @app.post("/run")
 async def run(req:RunRequest,authorization:str|None=Header(default=None)):
@@ -141,6 +158,20 @@ async def resume(req:ResumeRequest,authorization:str|None=Header(default=None)):
                 "plan":result.get("plan",[]),"results":result.get("results",[]),"summary":result.get("summary","")}
     except Exception as exc:
         raise HTTPException(status_code=502,detail=f"could not resume conductor: {exc}")
+
+@app.get("/runs/{thread_id}")
+async def get_run(thread_id:str,authorization:str|None=Header(default=None)):
+    auth(authorization)
+    config={"configurable":{"thread_id":thread_id}}
+    try:
+        snapshot=await conductor.aget_state(config)
+        interrupts=[]
+        for task in snapshot.tasks:
+            for item in task.interrupts:
+                interrupts.append(item.value)
+        return {"thread_id":thread_id,"values":snapshot.values,"next":list(snapshot.next),"interrupts":interrupts}
+    except Exception as exc:
+        raise HTTPException(status_code=404,detail=f"run not found: {exc}")
 
 @app.post("/stream")
 async def stream(req:RunRequest,authorization:str|None=Header(default=None)):
