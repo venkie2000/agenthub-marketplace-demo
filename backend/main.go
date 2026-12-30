@@ -1,6 +1,7 @@
 package main
 
 import (
+ "bytes"
  "context"
  "crypto/rand"
  "database/sql"
@@ -49,6 +50,7 @@ func initDB() error {
  {ID:"agent-url-health",Name:"Public URL Health Checker",Description:"Make a real HTTP request to a public URL and report status, latency and response details.",Category:"DevOps",Tools:[]string{"HTTP","DNS"},Status:"published"},
  {ID:"agent-json-validator",Name:"JSON Validator & Formatter",Description:"Validate JSON input and return formatted JSON or a precise parsing error.",Category:"Productivity",Tools:[]string{"JSON parser"},Status:"published"},
  {ID:"agent-log-analyzer",Name:"Log Error Analyzer",Description:"Analyze pasted application logs and count errors, warnings and common error lines.",Category:"Observability",Tools:[]string{"Text analysis"},Status:"published"},
+ {ID:"agent-ai-assistant",Name:"GPT Agent Assistant",Description:"Use OpenAI GPT to reason through engineering tasks and produce structured plans and recommendations.",Category:"AI",Tools:[]string{"OpenAI Responses API"},Status:"published"},
  {ID:"agent-health",Name:"Deployment Health Check",Description:"Validate service dependencies and deployment readiness before production releases.",Category:"DevOps",Tools:[]string{"GitLab CI","PostgreSQL","Redis"},Status:"published"},
  {ID:"agent-mr",Name:"AI Merge Request Reviewer",Description:"Review code changes and surface focused, actionable feedback. Requires an LLM integration.",Category:"Code review",Tools:[]string{"GitLab","LLM"},Status:"draft"},
  }
@@ -58,8 +60,30 @@ func initDB() error {
 func publicURL(raw string)(*url.URL,error){
  u,err:=url.ParseRequestURI(strings.TrimSpace(raw));if err!=nil{return nil,fmt.Errorf("enter a valid URL including https://")};if u.Scheme!="http"&&u.Scheme!="https"{return nil,fmt.Errorf("only http and https URLs are supported")};if u.User!=nil||u.Hostname()==""{return nil,fmt.Errorf("URL must have a valid public hostname")};host:=strings.ToLower(u.Hostname());if host=="localhost"||strings.HasSuffix(host,".localhost")||host=="metadata.google.internal"{return nil,fmt.Errorf("local and metadata hosts are blocked")};ips,err:=net.DefaultResolver.LookupIP(context.Background(),"ip",host);if err!=nil{return nil,fmt.Errorf("DNS lookup failed: %v",err)};for _,ip:=range ips{if ip.IsPrivate()||ip.IsLoopback()||ip.IsLinkLocalUnicast()||ip.IsLinkLocalMulticast()||ip.IsUnspecified(){return nil,fmt.Errorf("private or local network targets are blocked")}};return u,nil
 }
+type openAIResponse struct {
+ Output []struct { Type string `json:"type"`; Content []struct { Type string `json:"type"`; Text string `json:"text"` } `json:"content"` } `json:"output"`
+ Error *struct { Message string `json:"message"` } `json:"error"`
+}
+func runOpenAI(ctx context.Context, task string) (string,error) {
+ key:=strings.TrimSpace(os.Getenv("OPENAI_API_KEY"))
+ if key=="" { return "",fmt.Errorf("OpenAI is not configured. Add OPENAI_API_KEY to the agenthub-api Render environment.") }
+ model:=strings.TrimSpace(os.Getenv("OPENAI_MODEL")); if model=="" { model="gpt-6.3-astra" }
+ body:=map[string]any{"model":model,"store":false,"instructions":"You are AgentHub, an engineering agent. Understand the user's task, state assumptions, provide a practical plan and concrete output. Do not claim to have executed external actions or inspected systems. Clearly distinguish recommendations from verified facts.","input":task}
+ raw,_:=json.Marshal(body)
+ req,err:=http.NewRequestWithContext(ctx,"POST","https://api.openai.com/v1/responses",bytes.NewReader(raw)); if err!=nil{return "",err}
+ req.Header.Set("Authorization","Bearer "+key); req.Header.Set("Content-Type","application/json")
+ client:=&http.Client{Timeout:60*time.Second}; resp,err:=client.Do(req); if err!=nil{return "",fmt.Errorf("OpenAI request failed: %v",err)}; defer resp.Body.Close()
+ data,err:=io.ReadAll(io.LimitReader(resp.Body,2<<20)); if err!=nil{return "",err}
+ var parsed openAIResponse; if err=json.Unmarshal(data,&parsed);err!=nil{return "",fmt.Errorf("could not parse OpenAI response (HTTP %d)",resp.StatusCode)}
+ if resp.StatusCode<200||resp.StatusCode>=300 { if parsed.Error!=nil{return "",fmt.Errorf("OpenAI API error: %s",parsed.Error.Message)};return "",fmt.Errorf("OpenAI API returned HTTP %d",resp.StatusCode) }
+ var out []string; for _,item:=range parsed.Output { if item.Type=="message" { for _,c:=range item.Content { if c.Type=="output_text"&&c.Text!="" {out=append(out,c.Text)} } } }
+ if len(out)==0{return "",fmt.Errorf("OpenAI returned no text output")}
+ return strings.Join(out,"\\n"),nil
+}
 func runAgent(id string,in map[string]string)(string,error){
  switch id {
+ case "agent-ai-assistant":
+  task:=strings.TrimSpace(in["task"]); if task=="" {task=strings.TrimSpace(in["text"])}; if task=="" {return "",fmt.Errorf("enter a task for the GPT agent")}; ctx,cancel:=context.WithTimeout(context.Background(),65*time.Second); defer cancel(); return runOpenAI(ctx,task)
  case "agent-deployment-readiness":
   targets:=[]struct{name,env,kind string}{{"Application health URL","APP_HEALTH_URL","http"},{"PostgreSQL","POSTGRES_ADDR","tcp"},{"Redis","REDIS_ADDR","tcp"}}
   var lines []string;passed,configured:=0,0
@@ -83,6 +107,7 @@ func getAgent(id string)(Agent,error){var a Agent;var raw []byte;err:=db.QueryRo
 func main(){
  if err:=initDB();err!=nil{log.Fatalf("database initialization failed: %v",err)}
  mux:=http.NewServeMux()
+ mux.HandleFunc("/api/v1/runtime/status",func(w http.ResponseWriter,r *http.Request){configured:=strings.TrimSpace(os.Getenv("OPENAI_API_KEY"))!="";model:=strings.TrimSpace(os.Getenv("OPENAI_MODEL"));if model==""{model="gpt-6.3-astra"};write(w,200,map[string]any{"runtime":"openai-responses","provider":"openai","configured":configured,"model":model,"toolsEnabled":false})})
  mux.HandleFunc("/healthz",func(w http.ResponseWriter,r *http.Request){ctx,cancel:=context.WithTimeout(r.Context(),2*time.Second);defer cancel();if err:=db.PingContext(ctx);err!=nil{write(w,503,map[string]string{"status":"error","database":"unavailable"});return};write(w,200,map[string]string{"status":"ok","service":"agenthub-api","database":"connected"})})
  mux.HandleFunc("/api/v1/agents",func(w http.ResponseWriter,r *http.Request){
   switch r.Method{
