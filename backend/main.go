@@ -2,6 +2,8 @@ package main
 
 import (
  "context"
+ "crypto/rand"
+ "encoding/hex"
  "encoding/json"
  "fmt"
  "io"
@@ -13,7 +15,6 @@ import (
  "strings"
  "sync"
  "time"
- "github.com/google/uuid"
 )
 
 type Agent struct { ID string `json:"id"`; Name string `json:"name"`; Description string `json:"description"`; Category string `json:"category"`; Tools []string `json:"tools"`; Status string `json:"status"`; CreatedAt time.Time `json:"createdAt"` }
@@ -27,6 +28,7 @@ var agents = []Agent{
  {ID:"agent-mr",Name:"AI Merge Request Reviewer",Description:"Review code changes and surface focused, actionable feedback. Requires an LLM integration.",Category:"Code review",Tools:[]string{"GitLab","LLM"},Status:"draft",CreatedAt:time.Now()},
 }
 var executions []Execution
+func newID() string { b:=make([]byte,16); if _,err:=rand.Read(b);err!=nil{return fmt.Sprintf("run-%d",time.Now().UnixNano())}; return hex.EncodeToString(b) }
 func write(w http.ResponseWriter,status int,v any){w.Header().Set("Content-Type","application/json");w.WriteHeader(status);_ = json.NewEncoder(w).Encode(v)}
 func publicURL(raw string)(*url.URL,error){
  u,err:=url.ParseRequestURI(strings.TrimSpace(raw));if err!=nil{return nil,fmt.Errorf("enter a valid URL including https://")};if u.Scheme!="http"&&u.Scheme!="https"{return nil,fmt.Errorf("only http and https URLs are supported")};if u.User!=nil||u.Hostname()==""{return nil,fmt.Errorf("URL must have a valid public hostname")};host:=strings.ToLower(u.Hostname());if host=="localhost"||strings.HasSuffix(host,".localhost")||host=="metadata.google.internal"{return nil,fmt.Errorf("local and metadata hosts are blocked")};ips,err:=net.DefaultResolver.LookupIP(context.Background(),"ip",host);if err!=nil{return nil,fmt.Errorf("DNS lookup failed: %v",err)};for _,ip:=range ips{if ip.IsPrivate()||ip.IsLoopback()||ip.IsLinkLocalUnicast()||ip.IsLinkLocalMulticast()||ip.IsUnspecified(){return nil,fmt.Errorf("private or local network targets are blocked")}};return u,nil
@@ -47,7 +49,7 @@ func cors(next http.Handler) http.Handler{return http.HandlerFunc(func(w http.Re
 func main(){
  mux:=http.NewServeMux()
  mux.HandleFunc("/healthz",func(w http.ResponseWriter,r *http.Request){write(w,200,map[string]string{"status":"ok","service":"agenthub-api"})})
- mux.HandleFunc("/api/v1/agents",func(w http.ResponseWriter,r *http.Request){switch r.Method{case "GET":mu.RLock();defer mu.RUnlock();write(w,200,map[string]any{"agents":agents,"total":len(agents)});case "POST":var in struct{Name string `json:"name"`;Description string `json:"description"`;Category string `json:"category"`;Tools []string `json:"tools"`};if json.NewDecoder(r.Body).Decode(&in)!=nil||strings.TrimSpace(in.Name)==""{write(w,400,map[string]string{"error":"name is required"});return};if in.Category==""{in.Category="Productivity"};a:=Agent{ID:uuid.NewString(),Name:in.Name,Description:in.Description,Category:in.Category,Tools:in.Tools,Status:"draft",CreatedAt:time.Now()};mu.Lock();agents=append(agents,a);mu.Unlock();write(w,201,a);default:write(w,405,map[string]string{"error":"method not allowed"})}})
+ mux.HandleFunc("/api/v1/agents",func(w http.ResponseWriter,r *http.Request){switch r.Method{case "GET":mu.RLock();defer mu.RUnlock();write(w,200,map[string]any{"agents":agents,"total":len(agents)});case "POST":var in struct{Name string `json:"name"`;Description string `json:"description"`;Category string `json:"category"`;Tools []string `json:"tools"`};if json.NewDecoder(r.Body).Decode(&in)!=nil||strings.TrimSpace(in.Name)==""{write(w,400,map[string]string{"error":"name is required"});return};if in.Category==""{in.Category="Productivity"};a:=Agent{ID:newID(),Name:in.Name,Description:in.Description,Category:in.Category,Tools:in.Tools,Status:"draft",CreatedAt:time.Now()};mu.Lock();agents=append(agents,a);mu.Unlock();write(w,201,a);default:write(w,405,map[string]string{"error":"method not allowed"})}})
  mux.HandleFunc("/api/v1/agents/",func(w http.ResponseWriter,r *http.Request){parts:=strings.Split(strings.Trim(strings.TrimPrefix(r.URL.Path,"/api/v1/agents/"),"/"),"/");id:=parts[0]
   if len(parts)==2&&parts[1]=="execute"&&r.Method=="POST"{var in map[string]string;if err:=json.NewDecoder(r.Body).Decode(&in);err!=nil&&err!=io.EOF{write(w,400,map[string]string{"error":"invalid request body"});return};mu.RLock();var found *Agent;for i:=range agents{if agents[i].ID==id{copy:=agents[i];found=&copy;break}};mu.RUnlock();if found==nil{write(w,404,map[string]string{"error":"agent not found"});return};start:=time.Now();output,err:=runAgent(id,in);status:="completed";if err!=nil{status="failed";output=err.Error()};e:=Execution{ID:uuid.NewString(),AgentID:id,AgentName:found.Name,Status:status,Output:output,StartedAt:start,DurationMs:int(time.Since(start).Milliseconds())};mu.Lock();executions=append([]Execution{e},executions...);mu.Unlock();code:=201;if err!=nil{code=422};write(w,code,e);return}
   if len(parts)==1&&r.Method=="GET"{mu.RLock();defer mu.RUnlock();for _,a:=range agents{if a.ID==id{write(w,200,a);return}};write(w,404,map[string]string{"error":"agent not found"});return}
