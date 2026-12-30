@@ -22,6 +22,7 @@ conductor = None
 class RunRequest(BaseModel):
     task: str = Field(min_length=5, max_length=12000)
     mode: str = Field(default="guide", pattern="^(just|guide|control)$")
+    context: dict[str, Any] = Field(default_factory=dict)
 class ResumeRequest(BaseModel):
     thread_id: str
     approved: bool
@@ -180,7 +181,8 @@ async def run(req:RunRequest,authorization:str|None=Header(default=None)):
     config={"configurable":{"thread_id":thread_id}}
     try:
         intent=classify_intent(req.task)
-        result=await conductor.ainvoke({"task":req.task,"mode":req.mode,"intent":intent,"results":[]},config=config)
+        context=req.context
+        result=await conductor.ainvoke({"task":req.task,"mode":req.mode,"intent":intent,"context":context,"results":[]},config=config)
         pending=result.get("__interrupt__",[])
         if pending:
             value=pending[0].value if hasattr(pending[0],"value") else {}
