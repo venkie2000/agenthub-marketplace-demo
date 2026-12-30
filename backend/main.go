@@ -61,24 +61,53 @@ func publicURL(raw string)(*url.URL,error){
  u,err:=url.ParseRequestURI(strings.TrimSpace(raw));if err!=nil{return nil,fmt.Errorf("enter a valid URL including https://")};if u.Scheme!="http"&&u.Scheme!="https"{return nil,fmt.Errorf("only http and https URLs are supported")};if u.User!=nil||u.Hostname()==""{return nil,fmt.Errorf("URL must have a valid public hostname")};host:=strings.ToLower(u.Hostname());if host=="localhost"||strings.HasSuffix(host,".localhost")||host=="metadata.google.internal"{return nil,fmt.Errorf("local and metadata hosts are blocked")};ips,err:=net.DefaultResolver.LookupIP(context.Background(),"ip",host);if err!=nil{return nil,fmt.Errorf("DNS lookup failed: %v",err)};for _,ip:=range ips{if ip.IsPrivate()||ip.IsLoopback()||ip.IsLinkLocalUnicast()||ip.IsLinkLocalMulticast()||ip.IsUnspecified(){return nil,fmt.Errorf("private or local network targets are blocked")}};return u,nil
 }
 type openAIResponse struct {
- Output []struct { Type string `json:"type"`; Content []struct { Type string `json:"type"`; Text string `json:"text"` } `json:"content"` } `json:"output"`
+ Output []json.RawMessage `json:"output"`
  Error *struct { Message string `json:"message"` } `json:"error"`
+}
+func checkPublicURL(raw string) (string,error) {
+ u,err:=publicURL(raw); if err!=nil{return "",err}
+ client:=&http.Client{Timeout:8*time.Second,CheckRedirect:func(req *http.Request,via []*http.Request)error{if len(via)>=3{return fmt.Errorf("too many redirects")};_,e:=publicURL(req.URL.String());return e}}
+ start:=time.Now();req,err:=http.NewRequest("GET",u.String(),nil);if err!=nil{return "",err};req.Header.Set("User-Agent","AgentHub-AgentRuntime/1.0")
+ resp,err:=client.Do(req);if err!=nil{return "",err};defer resp.Body.Close();_,_=io.Copy(io.Discard,io.LimitReader(resp.Body,4096))
+ state:="HEALTHY";if resp.StatusCode<200||resp.StatusCode>=400{state="UNHEALTHY"}
+ return fmt.Sprintf("URL: %s\\nHTTP status: %s\\nLatency: %d ms\\nResult: %s",u.Redacted(),resp.Status,time.Since(start).Milliseconds(),state),nil
+}
+func executeAgentTool(name string,args string) (string,error) {
+ switch name {
+ case "check_public_url":
+  var in struct{ URL string `json:"url"` };if err:=json.Unmarshal([]byte(args),&in);err!=nil{return "",fmt.Errorf("invalid tool arguments")}
+  if strings.TrimSpace(in.URL)==""{return "",fmt.Errorf("url is required")}
+  return checkPublicURL(in.URL)
+ default:return "",fmt.Errorf("tool is not allowlisted: %s",name)
+ }
 }
 func runOpenAI(ctx context.Context, task string) (string,error) {
  key:=strings.TrimSpace(os.Getenv("OPENAI_API_KEY"))
  if key=="" { return "",fmt.Errorf("OpenAI is not configured. Add OPENAI_API_KEY to the agenthub-api Render environment.") }
- model:=strings.TrimSpace(os.Getenv("OPENAI_MODEL")); if model=="" { model="gpt-6.3-astra" }
- body:=map[string]any{"model":model,"store":false,"instructions":"You are AgentHub, an engineering agent. Understand the user's task, state assumptions, provide a practical plan and concrete output. Do not claim to have executed external actions or inspected systems. Clearly distinguish recommendations from verified facts.","input":task}
- raw,_:=json.Marshal(body)
- req,err:=http.NewRequestWithContext(ctx,"POST","https://api.openai.com/v1/responses",bytes.NewReader(raw)); if err!=nil{return "",err}
- req.Header.Set("Authorization","Bearer "+key); req.Header.Set("Content-Type","application/json")
- client:=&http.Client{Timeout:60*time.Second}; resp,err:=client.Do(req); if err!=nil{return "",fmt.Errorf("OpenAI request failed: %v",err)}; defer resp.Body.Close()
- data,err:=io.ReadAll(io.LimitReader(resp.Body,2<<20)); if err!=nil{return "",err}
- var parsed openAIResponse; if err=json.Unmarshal(data,&parsed);err!=nil{return "",fmt.Errorf("could not parse OpenAI response (HTTP %d)",resp.StatusCode)}
- if resp.StatusCode<200||resp.StatusCode>=300 { if parsed.Error!=nil{return "",fmt.Errorf("OpenAI API error: %s",parsed.Error.Message)};return "",fmt.Errorf("OpenAI API returned HTTP %d",resp.StatusCode) }
- var out []string; for _,item:=range parsed.Output { if item.Type=="message" { for _,c:=range item.Content { if c.Type=="output_text"&&c.Text!="" {out=append(out,c.Text)} } } }
- if len(out)==0{return "",fmt.Errorf("OpenAI returned no text output")}
- return strings.Join(out,"\n"),nil
+ model:=strings.TrimSpace(os.Getenv("OPENAI_MODEL")); if model=="" { model="gpt-6.2-sol" }
+ tools:=[]any{map[string]any{"type":"function","name":"check_public_url","description":"Make a real HTTP health check against a user-supplied public URL. Private, loopback, link-local and metadata network targets are blocked.","parameters":map[string]any{"type":"object","properties":map[string]any{"url":map[string]any{"type":"string","description":"Public HTTP or HTTPS URL to check"}},"required":[]string{"url"},"additionalProperties":false},"strict":true}}
+ input:=[]any{map[string]any{"role":"user","content":task}}
+ client:=&http.Client{Timeout:60*time.Second}
+ for turn:=0;turn<5;turn++ {
+  body:=map[string]any{"model":model,"store":false,"instructions":"You are AgentHub, an engineering agent. Use the check_public_url tool when the user asks you to verify a public URL or endpoint. Only claim checks that the tool actually performed. Never claim to have inspected private systems or executed unavailable integrations. Explain tool results and distinguish verified facts from recommendations.","input":input,"tools":tools,"tool_choice":"auto"}
+  raw,_:=json.Marshal(body);req,err:=http.NewRequestWithContext(ctx,"POST","https://api.openai.com/v1/responses",bytes.NewReader(raw));if err!=nil{return "",err}
+  req.Header.Set("Authorization","Bearer "+key);req.Header.Set("Content-Type","application/json")
+  resp,err:=client.Do(req);if err!=nil{return "",fmt.Errorf("OpenAI request failed: %v",err)}
+  data,readErr:=io.ReadAll(io.LimitReader(resp.Body,2<<20));resp.Body.Close();if readErr!=nil{return "",readErr}
+  var parsed openAIResponse;if err=json.Unmarshal(data,&parsed);err!=nil{return "",fmt.Errorf("could not parse OpenAI response (HTTP %d)",resp.StatusCode)}
+  if resp.StatusCode<200||resp.StatusCode>=300 {if parsed.Error!=nil{return "",fmt.Errorf("OpenAI API error: %s",parsed.Error.Message)};return "",fmt.Errorf("OpenAI API returned HTTP %d",resp.StatusCode)}
+  var calls []struct{Name string `json:"name"`;Arguments string `json:"arguments"`;CallID string `json:"call_id"`}
+  var textOut []string
+  for _,rawItem:=range parsed.Output {
+   var item map[string]any;if json.Unmarshal(rawItem,&item)!=nil{continue}
+   if item["type"]=="function_call" {var c struct{Name string `json:"name"`;Arguments string `json:"arguments"`;CallID string `json:"call_id"`};_ = json.Unmarshal(rawItem,&c);calls=append(calls,c)}
+   if item["type"]=="message" {var m struct{Content []struct{Type string `json:"type"`;Text string `json:"text"`} `json:"content"`};_ = json.Unmarshal(rawItem,&m);for _,c:=range m.Content{if c.Type=="output_text"&&c.Text!=""{textOut=append(textOut,c.Text)}}}
+   input=append(input,json.RawMessage(rawItem))
+  }
+  if len(calls)==0 {if len(textOut)==0{return "",fmt.Errorf("OpenAI returned no text output")};return strings.Join(textOut,"\\n"),nil}
+  for _,call:=range calls {result,toolErr:=executeAgentTool(call.Name,call.Arguments);if toolErr!=nil{result="Tool error: "+toolErr.Error()};input=append(input,map[string]any{"type":"function_call_output","call_id":call.CallID,"output":result})}
+ }
+ return "",fmt.Errorf("agent reached the maximum of 5 reasoning/tool turns")
 }
 func runAgent(id string,in map[string]string)(string,error){
  switch id {
