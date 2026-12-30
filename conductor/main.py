@@ -1,118 +1,163 @@
-import json, os, secrets
+import asyncio, json, os, secrets, sqlite3, uuid
 from typing import TypedDict, Any
 import httpx
 from fastapi import FastAPI, Header, HTTPException
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from langgraph.graph import StateGraph, END
+from langgraph.types import interrupt, Command
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langchain_openai import ChatOpenAI
 
 AGENTHUB_API = os.getenv("AGENTHUB_API", "https://agenthub-api-gaiw.onrender.com").rstrip("/")
 OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4.1-mini")
 API_KEY = os.getenv("CONDUCTOR_API_KEY", "")
-
-app = FastAPI(title="AgentHub LangGraph Conductor", version="0.1.0")
+CHECKPOINT_PATH = os.getenv("CHECKPOINT_PATH", "/tmp/agenthub-conductor.sqlite")
+app = FastAPI(title="AgentHub LangGraph Conductor", version="0.2.0")
+checkpointer = None
+conductor = None
 
 class RunRequest(BaseModel):
     task: str = Field(min_length=5, max_length=12000)
-
-class ConductorState(TypedDict, total=False):
+class ResumeRequest(BaseModel):
+    thread_id: str
+    approved: bool
+    comment: str = ""
+class State(TypedDict, total=False):
     task: str
     agents: list[dict[str, Any]]
     plan: list[dict[str, str]]
     results: list[dict[str, Any]]
     summary: str
+    approved: bool
+    approval_comment: str
+
+def auth(authorization: str | None):
+    if not API_KEY:
+        raise HTTPException(status_code=503, detail="CONDUCTOR_API_KEY is not configured")
+    supplied=(authorization or "").removeprefix("Bearer ").strip()
+    if not secrets.compare_digest(supplied,API_KEY):
+        raise HTTPException(status_code=401,detail="unauthorized")
 
 async def get_agents():
     async with httpx.AsyncClient(timeout=20) as client:
-        r = await client.get(f"{AGENTHUB_API}/api/v1/agents")
-        r.raise_for_status()
-        return [a for a in r.json().get("agents", []) if a.get("status") == "published"]
+        r=await client.get(f"{AGENTHUB_API}/api/v1/agents");r.raise_for_status()
+        return [a for a in r.json().get("agents",[]) if a.get("status")=="published"]
 
-async def plan_node(state: ConductorState):
-    agents = await get_agents()
-    if not agents:
-        return {"agents": [], "plan": []}
-    catalog = [{"id": a["id"], "name": a["name"], "description": a.get("description", "")} for a in agents]
-    llm = ChatOpenAI(model=OPENAI_MODEL, temperature=0)
-    prompt = (
-        "You are an agent orchestration planner. Select only agents from the supplied catalog "
-        "that are relevant to the user's task. Never invent agent IDs. Choose at most 5. "
-        "Return JSON only in this shape: {\"steps\":[{\"agent_id\":\"...\",\"reason\":\"...\"}]}. "
-        "If no agent is relevant, return an empty steps array. Do not propose write actions.\n"
-        f"Task: {state['task']}\nCatalog: {json.dumps(catalog)}"
-    )
-    response = await llm.ainvoke(prompt)
-    content = response.content if isinstance(response.content, str) else str(response.content)
+async def plan_node(state: State):
+    agents=await get_agents()
+    catalog=[{"id":a["id"],"name":a["name"],"description":a.get("description","")} for a in agents]
+    llm=ChatOpenAI(model=OPENAI_MODEL,temperature=0)
+    prompt=("Select up to 5 relevant agents from this catalog. Never invent IDs. "
+      "Return JSON only: {\"steps\":[{\"agent_id\":\"...\",\"reason\":\"...\"}]}. "
+      "Only select agents that can provide useful evidence for the task.\n"
+      f"Task: {state['task']}\nCatalog: {json.dumps(catalog)}")
+    response=await llm.ainvoke(prompt)
+    content=response.content if isinstance(response.content,str) else str(response.content)
     try:
-        parsed = json.loads(content[content.find("{"):content.rfind("}")+1])
-        valid = {a["id"] for a in agents}
-        plan = [x for x in parsed.get("steps", []) if x.get("agent_id") in valid][:5]
-    except Exception:
-        plan = []
-    return {"agents": agents, "plan": plan}
+        parsed=json.loads(content[content.find("{"):content.rfind("}")+1])
+        valid={a["id"] for a in agents}
+        plan=[x for x in parsed.get("steps",[]) if x.get("agent_id") in valid][:5]
+    except Exception: plan=[]
+    return {"agents":agents,"plan":plan}
 
-async def execute_node(state: ConductorState):
-    by_id = {a["id"]: a for a in state.get("agents", [])}
-    results = []
+async def approval_node(state: State):
+    decision=interrupt({"type":"approval_required","message":"Review the proposed agent execution plan before running it.","task":state["task"],"plan":state.get("plan",[])})
+    return {"approved":bool(decision.get("approved",False)),"approval_comment":decision.get("comment","")}
+
+def route_after_approval(state: State):
+    return "execute" if state.get("approved") else "rejected"
+
+async def execute_one(client,agent,task,reason):
+    try:
+        r=await client.post(f"{AGENTHUB_API}/api/v1/agents/{agent['id']}/execute",json={"task":task,"text":task})
+        try: payload=r.json()
+        except Exception: payload={}
+        return {"agent_id":agent["id"],"agent_name":agent["name"],"status":"completed" if r.is_success else "failed",
+                "output":payload.get("output",payload.get("error",r.text[:2000])),"reason":reason}
+    except Exception as exc:
+        return {"agent_id":agent["id"],"agent_name":agent["name"],"status":"failed","error":str(exc),"reason":reason}
+
+async def execute_node(state: State):
+    by_id={a["id"]:a for a in state.get("agents",[])}
+    selected=[(by_id[s["agent_id"]],s.get("reason","")) for s in state.get("plan",[]) if s["agent_id"] in by_id]
     async with httpx.AsyncClient(timeout=100) as client:
-        for step in state.get("plan", []):
-            agent = by_id.get(step["agent_id"])
-            if not agent:
-                continue
-            try:
-                response = await client.post(
-                    f"{AGENTHUB_API}/api/v1/agents/{agent['id']}/execute",
-                    json={"task": state["task"], "text": state["task"]},
-                )
-                payload = response.json()
-                results.append({
-                    "agent_id": agent["id"], "agent_name": agent["name"],
-                    "status": "completed" if response.is_success else "failed",
-                    "output": payload.get("output", payload.get("error", "No output")),
-                    "reason": step.get("reason", ""),
-                })
-            except Exception as exc:
-                results.append({"agent_id": agent["id"], "agent_name": agent["name"],
-                                "status": "failed", "error": str(exc)})
-    return {"results": results}
+        results=await asyncio.gather(*(execute_one(client,a,state["task"],reason) for a,reason in selected))
+    return {"results":results}
 
-async def aggregate_node(state: ConductorState):
-    results = state.get("results", [])
-    llm = ChatOpenAI(model=OPENAI_MODEL, temperature=0)
-    prompt = (
-        "Summarize the multi-agent results for the user. Distinguish successful checks, failures, "
-        "and missing coverage. Do not claim a check passed unless an agent output explicitly supports it. "
-        "Do not recommend or claim that any write action was performed.\n"
-        f"Task: {state['task']}\nResults: {json.dumps(results)}"
-    )
-    response = await llm.ainvoke(prompt)
-    content = response.content if isinstance(response.content, str) else str(response.content)
-    return {"summary": content}
+async def aggregate_node(state: State):
+    if not state.get("approved"):
+        return {"summary":"Execution was not approved. No agents were run."}
+    llm=ChatOpenAI(model=OPENAI_MODEL,temperature=0)
+    prompt=("Summarize these multi-agent results. Distinguish successes, failures and missing coverage. "
+      "Never claim a check passed unless its output supports that.\n"
+      f"Task: {state['task']}\nResults: {json.dumps(state.get('results',[]))}")
+    response=await llm.ainvoke(prompt)
+    return {"summary":response.content if isinstance(response.content,str) else str(response.content)}
 
-graph = StateGraph(ConductorState)
-graph.add_node("plan", plan_node)
-graph.add_node("execute", execute_node)
-graph.add_node("aggregate", aggregate_node)
-graph.set_entry_point("plan")
-graph.add_edge("plan", "execute")
-graph.add_edge("execute", "aggregate")
-graph.add_edge("aggregate", END)
-conductor = graph.compile()
+def build_graph():
+    g=StateGraph(State)
+    g.add_node("plan",plan_node);g.add_node("approval",approval_node)
+    g.add_node("execute",execute_node);g.add_node("aggregate",aggregate_node)
+    g.add_node("rejected",lambda state: {"summary":"Execution was rejected by the approver. No agents were run."})
+    g.set_entry_point("plan");g.add_edge("plan","approval")
+    g.add_conditional_edges("approval",route_after_approval,{"execute":"execute","rejected":"rejected"})
+    g.add_edge("execute","aggregate");g.add_edge("rejected",END);g.add_edge("aggregate",END)
+    return g.compile(checkpointer=checkpointer)
+
+@app.on_event("startup")
+async def startup():
+    global checkpointer,conductor
+    checkpointer=AsyncSqliteSaver.from_conn_string(CHECKPOINT_PATH)
+    await checkpointer.setup()
+    conductor=build_graph()
 
 @app.get("/healthz")
 async def health():
-    return {"status": "ok", "runtime": "langgraph"}
+    return {"status":"ok","runtime":"langgraph","checkpoint":"sqlite","parallel_agent_execution":True,"approval_gate":True}
 
 @app.post("/run")
-async def run(req: RunRequest, authorization: str | None = Header(default=None)):
-    if not API_KEY:
-        raise HTTPException(status_code=503, detail="CONDUCTOR_API_KEY is not configured")
-    supplied = (authorization or "").removeprefix("Bearer ").strip()
-    if not secrets.compare_digest(supplied, API_KEY):
-        raise HTTPException(status_code=401, detail="unauthorized")
+async def run(req:RunRequest,authorization:str|None=Header(default=None)):
+    auth(authorization)
+    thread_id=str(uuid.uuid4())
+    config={"configurable":{"thread_id":thread_id}}
     try:
-        result = await conductor.ainvoke({"task": req.task, "results": []})
-        return {"runtime": "langgraph", "plan": result.get("plan", []),
-                "results": result.get("results", []), "summary": result.get("summary", "")}
+        result=await conductor.ainvoke({"task":req.task,"results":[]},config=config)
+        pending=result.get("__interrupt__",[])
+        if pending:
+            value=pending[0].value if hasattr(pending[0],"value") else {}
+            return {"runtime":"langgraph","thread_id":thread_id,"status":"awaiting_approval","plan":value.get("plan",[]),"approval":value}
+        return {"runtime":"langgraph","thread_id":thread_id,"status":"completed","plan":result.get("plan",[]),"results":result.get("results",[]),"summary":result.get("summary","")}
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"conductor execution failed: {exc}")
+        raise HTTPException(status_code=502,detail=f"conductor execution failed: {exc}")
+
+@app.post("/resume")
+async def resume(req:ResumeRequest,authorization:str|None=Header(default=None)):
+    auth(authorization)
+    config={"configurable":{"thread_id":req.thread_id}}
+    try:
+        result=await conductor.ainvoke(Command(resume={"approved":req.approved,"comment":req.comment}),config=config)
+        return {"runtime":"langgraph","thread_id":req.thread_id,"status":"completed" if req.approved else "rejected",
+                "plan":result.get("plan",[]),"results":result.get("results",[]),"summary":result.get("summary","")}
+    except Exception as exc:
+        raise HTTPException(status_code=502,detail=f"could not resume conductor: {exc}")
+
+@app.post("/stream")
+async def stream(req:RunRequest,authorization:str|None=Header(default=None)):
+    auth(authorization)
+    async def events():
+        thread_id=str(uuid.uuid4());config={"configurable":{"thread_id":thread_id}}
+        yield "event: started\\ndata: "+json.dumps({"thread_id":thread_id})+"\\n\\n"
+        try:
+            async for chunk in conductor.astream({"task":req.task,"results":[]},config=config,stream_mode="updates"):
+                yield "event: update\\ndata: "+json.dumps(chunk,default=str)+"\\n\\n"
+            snap=await conductor.aget_state(config)
+            interrupts=snap.tasks[0].interrupts if snap.tasks else []
+            if interrupts:
+                val=interrupts[0].value
+                yield "event: approval_required\\ndata: "+json.dumps({"thread_id":thread_id,"approval":val})+"\\n\\n"
+            else:
+                yield "event: completed\\ndata: "+json.dumps({"thread_id":thread_id,"state":snap.values},default=str)+"\\n\\n"
+        except Exception as exc:
+            yield "event: error\\ndata: "+json.dumps({"error":str(exc)})+"\\n\\n"
+    return StreamingResponse(events(),media_type="text/event-stream")
