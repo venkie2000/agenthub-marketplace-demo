@@ -4,6 +4,7 @@ import (
  "bytes"
  "context"
  "crypto/rand"
+ "crypto/subtle"
  "database/sql"
  "encoding/hex"
  "encoding/json"
@@ -142,6 +143,10 @@ func executeMCPAgent(agentID string,version int,args map[string]any)(Execution,e
  if runErr!=nil{return ex,runErr};return ex,nil
 }
 func mcpHandler(w http.ResponseWriter,r *http.Request){
+ expected:=strings.TrimSpace(os.Getenv("MCP_API_KEY"))
+ if expected==""{http.Error(w,"MCP endpoint is not configured: MCP_API_KEY is required",http.StatusServiceUnavailable);return}
+ supplied:=strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"),"Bearer "))
+ if len(supplied)!=len(expected)||subtle.ConstantTimeCompare([]byte(supplied),[]byte(expected))!=1{http.Error(w,"unauthorized",http.StatusUnauthorized);return}
  if r.Method=="GET"{w.Header().Set("Allow","POST");http.Error(w,"MCP Streamable HTTP endpoint: use POST",http.StatusMethodNotAllowed);return}
  if r.Method!="POST"{w.Header().Set("Allow","POST");http.Error(w,"method not allowed",http.StatusMethodNotAllowed);return}
  var req mcpRequest
