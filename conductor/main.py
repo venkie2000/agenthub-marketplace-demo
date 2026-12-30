@@ -48,7 +48,7 @@ async def get_agents():
 
 async def plan_node(state: State):
     agents=await get_agents()
-    catalog=[{"id":a["id"],"name":a["name"],"description":a.get("description","")} for a in agents]
+    catalog=[{"id":a["id"],"name":a["name"],"description":a.get("description",""),"version":a.get("version",1)} for a in agents]
     llm=ChatOpenAI(model=OPENAI_MODEL,temperature=0)
     prompt=("Select up to 5 relevant agents from this catalog. Never invent IDs. "
       "Return JSON only: {\"steps\":[{\"agent_id\":\"...\",\"reason\":\"...\"}]}. "
@@ -72,7 +72,9 @@ def route_after_approval(state: State):
 
 async def execute_one(client,agent,task,reason):
     try:
-        r=await client.post(f"{AGENTHUB_API}/api/v1/agents/{agent['id']}/execute",json={"task":task,"text":task})
+        version=int(agent.get("version",1))
+        url=f"{AGENTHUB_API}/api/v1/agents/{agent['id']}/versions/{version}/execute"
+        r=await client.post(url,json={"task":task,"text":task})
         try: payload=r.json()
         except Exception: payload={}
         return {"agent_id":agent["id"],"agent_name":agent["name"],"status":"completed" if r.is_success else "failed",
@@ -133,6 +135,23 @@ async def shutdown():
 async def auth_check(authorization: str | None = Header(default=None)):
     auth(authorization)
     return {"authenticated": True}
+
+@app.get("/openai-check")
+async def openai_check(authorization: str | None = Header(default=None)):
+    auth(authorization)
+    key=os.getenv("OPENAI_API_KEY","").strip()
+    if not key:
+        return {"configured":False,"reachable":False,"message":"OPENAI_API_KEY is missing."}
+    try:
+        async with httpx.AsyncClient(timeout=12) as client:
+            response=await client.get("https://api.openai.com/v1/models",headers={"Authorization":f"Bearer {key}"})
+        if response.status_code==200:
+            return {"configured":True,"reachable":True,"message":"OpenAI accepted the configured API key."}
+        if response.status_code==401:
+            return {"configured":True,"reachable":False,"message":"OpenAI rejected the API key (401). Check the key in Render."}
+        return {"configured":True,"reachable":False,"message":f"OpenAI returned HTTP {response.status_code}."}
+    except Exception:
+        return {"configured":True,"reachable":False,"message":"Could not reach the OpenAI API from the conductor service."}
 
 @app.get("/healthz")
 async def health():
