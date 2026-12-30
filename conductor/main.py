@@ -129,6 +129,11 @@ async def shutdown():
     if checkpointer_context is not None:
         await checkpointer_context.__aexit__(None,None,None)
 
+@app.get("/auth-check")
+async def auth_check(authorization: str | None = Header(default=None)):
+    auth(authorization)
+    return {"authenticated": True}
+
 @app.get("/healthz")
 async def health():
     return {"status":"ok","runtime":"langgraph","checkpoint":getattr(app.state,"checkpoint_backend","unknown"),"parallel_agent_execution":True,"approval_gate":True}
