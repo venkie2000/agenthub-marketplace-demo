@@ -55,6 +55,7 @@ func initDB() error {
  `CREATE TABLE IF NOT EXISTS executions(id TEXT PRIMARY KEY,agent_id TEXT NOT NULL,agent_name TEXT NOT NULL,version INTEGER NOT NULL DEFAULT 1,status TEXT NOT NULL,output TEXT NOT NULL DEFAULT '',started_at TIMESTAMPTZ NOT NULL,duration_ms INTEGER NOT NULL DEFAULT 0)`,
  `ALTER TABLE executions ADD COLUMN IF NOT EXISTS version INTEGER NOT NULL DEFAULT 1`,
  `CREATE TABLE IF NOT EXISTS adlc_initiatives(id TEXT PRIMARY KEY,data JSONB NOT NULL,created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW())`,
+ `CREATE TABLE IF NOT EXISTS services(id TEXT PRIMARY KEY,name TEXT NOT NULL UNIQUE,repository TEXT NOT NULL DEFAULT '',description TEXT NOT NULL DEFAULT '',owner TEXT NOT NULL DEFAULT '',environment TEXT NOT NULL DEFAULT '',dependencies JSONB NOT NULL DEFAULT '[]'::jsonb,created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW())`,
  }
  for _,q:=range stmts{if _,e=db.ExecContext(ctx,q);e!=nil{return e}}
  seeds:=[]Agent{
@@ -250,6 +251,23 @@ func main(){
   if len(p)==2&&p[1]=="publish"&&r.Method=="POST"{res,e:=db.Exec(`UPDATE agents SET status='published' WHERE id=$1`,agentID);if e!=nil{reply(w,500,map[string]string{"error":e.Error()});return};n,_:=res.RowsAffected();if n==0{reply(w,404,map[string]string{"error":"agent not found"});return};a,_:=getAgent(agentID);reply(w,200,a);return}
   if len(p)>=2&&p[len(p)-1]=="execute"&&r.Method=="POST"{a,e:=getAgent(agentID);if e!=nil{reply(w,404,map[string]string{"error":"agent not found"});return};if len(p)==4&&p[1]=="versions"{var n int;if _,e=fmt.Sscanf(p[2],"%d",&n);e!=nil{reply(w,400,map[string]string{"error":"invalid version"});return};a,e=getVersion(agentID,n);if e!=nil{reply(w,404,map[string]string{"error":"version not found"});return}};var in map[string]string;if e=json.NewDecoder(r.Body).Decode(&in);e!=nil&&e!=io.EOF{reply(w,400,map[string]string{"error":"invalid request body"});return};start:=time.Now();output,runErr:=runAgent(a,in);status:="completed";if runErr!=nil{status="failed";output=runErr.Error()};ex:=Execution{ID:id(),AgentID:agentID,AgentName:a.Name,Version:a.Version,Status:status,Output:output,StartedAt:start,DurationMs:int(time.Since(start).Milliseconds())};_,e=db.Exec(`INSERT INTO executions(id,agent_id,agent_name,version,status,output,started_at,duration_ms) VALUES($1,$2,$3,$4,$5,$6,$7,$8)`,ex.ID,ex.AgentID,ex.AgentName,ex.Version,ex.Status,ex.Output,ex.StartedAt,ex.DurationMs);if e!=nil{reply(w,500,map[string]string{"error":"could not save execution"});return};code:=201;if runErr!=nil{code=422};reply(w,code,ex);return}
   reply(w,404,map[string]string{"error":"route not found"})
+ })
+ mux.HandleFunc("/api/v1/services",func(w http.ResponseWriter,r *http.Request){
+  type Service struct{ID string `+"`"+`json:"id"`+"`"+`;Name string `+"`"+`json:"name"`+"`"+`;Repository string `+"`"+`json:"repository"`+"`"+`;Description string `+"`"+`json:"description"`+"`"+`;Owner string `+"`"+`json:"owner"`+"`"+`;Environment string `+"`"+`json:"environment"`+"`"+`;Dependencies []string `+"`"+`json:"dependencies"`+"`"+`;CreatedAt time.Time `+"`"+`json:"createdAt"`+"`"+`;UpdatedAt time.Time `+"`"+`json:"updatedAt"`+"`"+`}
+  if r.Method=="GET"{
+   rows,e:=db.QueryContext(r.Context(),"SELECT id,name,repository,description,owner,environment,dependencies,created_at,updated_at FROM services ORDER BY name")
+   if e!=nil{reply(w,500,map[string]string{"error":"could not load service catalogue"});return};defer rows.Close()
+   out:=[]Service{};for rows.Next(){var s Service;var raw []byte;if e=rows.Scan(&s.ID,&s.Name,&s.Repository,&s.Description,&s.Owner,&s.Environment,&raw,&s.CreatedAt,&s.UpdatedAt);e!=nil{reply(w,500,map[string]string{"error":"could not read service catalogue"});return};_ = json.Unmarshal(raw,&s.Dependencies);out=append(out,s)}
+   reply(w,200,map[string]any{"services":out,"total":len(out)});return
+  }
+  if r.Method!="POST"{reply(w,405,map[string]string{"error":"method not allowed"});return}
+  r.Body=http.MaxBytesReader(w,r.Body,64<<10)
+  var s Service;if e:=json.NewDecoder(r.Body).Decode(&s);e!=nil{reply(w,400,map[string]string{"error":"invalid service payload"});return}
+  s.Name=strings.TrimSpace(s.Name);s.Repository=strings.TrimSpace(s.Repository);if s.Name==""{reply(w,400,map[string]string{"error":"service name is required"});return}
+  if s.Dependencies==nil{s.Dependencies=[]string{}};if s.ID==""{s.ID=slug(s.Name)};if s.ID==""{reply(w,400,map[string]string{"error":"invalid service id"});return}
+  raw,_:=json.Marshal(s.Dependencies)
+  _,e:=db.ExecContext(r.Context(),"INSERT INTO services(id,name,repository,description,owner,environment,dependencies) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(id) DO UPDATE SET name=EXCLUDED.name,repository=EXCLUDED.repository,description=EXCLUDED.description,owner=EXCLUDED.owner,environment=EXCLUDED.environment,dependencies=EXCLUDED.dependencies,updated_at=NOW()",s.ID,s.Name,s.Repository,s.Description,s.Owner,s.Environment,raw)
+  if e!=nil{reply(w,409,map[string]string{"error":"could not save service; check that the service name is unique"});return};s.CreatedAt=time.Now();s.UpdatedAt=s.CreatedAt;reply(w,200,s)
  })
  mux.HandleFunc("/api/v1/initiatives",func(w http.ResponseWriter,r *http.Request){
   if r.Method!="GET"{reply(w,405,map[string]string{"error":"method not allowed"});return}
