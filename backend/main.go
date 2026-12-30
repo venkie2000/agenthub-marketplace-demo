@@ -254,14 +254,15 @@ func main(){
  })
  mux.HandleFunc("/api/v1/executions",func(w http.ResponseWriter,r *http.Request){if r.Method!="GET"{reply(w,405,map[string]string{"error":"method not allowed"});return};rows,e:=db.Query(`SELECT id,agent_id,agent_name,version,status,output,started_at,duration_ms FROM executions ORDER BY started_at DESC LIMIT 200`);if e!=nil{reply(w,500,map[string]string{"error":e.Error()});return};defer rows.Close();out:=[]Execution{};for rows.Next(){var x Execution;if e=rows.Scan(&x.ID,&x.AgentID,&x.AgentName,&x.Version,&x.Status,&x.Output,&x.StartedAt,&x.DurationMs);e!=nil{reply(w,500,map[string]string{"error":e.Error()});return};out=append(out,x)};reply(w,200,map[string]any{"executions":out,"total":len(out)})})
  mux.HandleFunc("/api/v1/conductor/",func(w http.ResponseWriter,r *http.Request){
-  if r.Method!="POST"{reply(w,405,map[string]string{"error":"method not allowed"});return}
   suffix:=strings.TrimPrefix(r.URL.Path,"/api/v1/conductor/")
-  if suffix!="run"&&suffix!="resume"&&suffix!="stream"{reply(w,404,map[string]string{"error":"route not found"});return}
+  isRunLookup:=r.Method=="GET"&&strings.HasPrefix(suffix,"runs/")&&len(strings.TrimPrefix(suffix,"runs/"))>0
+  if r.Method!="POST"&&!isRunLookup{reply(w,405,map[string]string{"error":"method not allowed"});return}
+  if !isRunLookup&&suffix!="run"&&suffix!="resume"&&suffix!="stream"{reply(w,404,map[string]string{"error":"route not found"});return}
   target:=strings.TrimRight(strings.TrimSpace(os.Getenv("CONDUCTOR_URL")),"/")
   if target==""{reply(w,503,map[string]string{"error":"LangGraph conductor is not configured"});return}
   body,e:=io.ReadAll(io.LimitReader(r.Body,1<<20));if e!=nil{reply(w,400,map[string]string{"error":"could not read request"});return}
   ctx,cancel:=context.WithTimeout(r.Context(),5*time.Minute);defer cancel()
-  req,e:=http.NewRequestWithContext(ctx,http.MethodPost,target+"/"+suffix,bytes.NewReader(body));if e!=nil{reply(w,500,map[string]string{"error":"could not create conductor request"});return}
+  req,e:=http.NewRequestWithContext(ctx,r.Method,target+"/"+suffix,bytes.NewReader(body));if e!=nil{reply(w,500,map[string]string{"error":"could not create conductor request"});return}
   req.Header.Set("Content-Type","application/json")
   if token:=strings.TrimSpace(os.Getenv("CONDUCTOR_API_KEY"));token!=""{req.Header.Set("Authorization","Bearer "+token)}
   resp,e:=(&http.Client{Timeout:5*time.Minute}).Do(req);if e!=nil{reply(w,502,map[string]string{"error":"LangGraph conductor unavailable"});return};defer resp.Body.Close()
