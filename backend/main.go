@@ -105,9 +105,83 @@ func runAgent(a Agent,in map[string]string)(string,error){
   return "",fmt.Errorf("runtime not configured for this agent")
  }
 }
+
+type mcpRequest struct {
+ JSONRPC string `json:"jsonrpc"`
+ ID any `json:"id"`
+ Method string `json:"method"`
+ Params json.RawMessage `json:"params"`
+}
+func mcpResult(w http.ResponseWriter,id any,result any){
+ reply(w,200,map[string]any{"jsonrpc":"2.0","id":id,"result":result})
+}
+func mcpError(w http.ResponseWriter,id any,code int,message string){
+ reply(w,200,map[string]any{"jsonrpc":"2.0","id":id,"error":map[string]any{"code":code,"message":message}})
+}
+func slug(s string)string{
+ s=strings.ToLower(strings.TrimSpace(s));var b strings.Builder;dash:=false
+ for _,r:=range s{if r>='a'&&r<='z'||r>='0'&&r<='9'{b.WriteRune(r);dash=false}else if !dash&&b.Len()>0{b.WriteByte('-');dash=true}}
+ return strings.Trim(b.String(),"-")
+}
+func publishedAgents()([]Agent,error){
+ rows,e:=db.Query(`SELECT `+agentCols+` FROM agents WHERE status='published' ORDER BY name`);if e!=nil{return nil,e};defer rows.Close()
+ out:=[]Agent{};for rows.Next(){a,e:=scanAgent(rows);if e!=nil{return nil,e};out=append(out,a)};return out,rows.Err()
+}
+func executeMCPAgent(agentID string,version int,args map[string]any)(Execution,error){
+ a,e:=getAgent(agentID);if e!=nil{return Execution{},fmt.Errorf("agent not found")}
+ if a.Status!="published"{return Execution{},fmt.Errorf("agent is not published")}
+ if version>0{a,e=getVersion(agentID,version);if e!=nil{return Execution{},fmt.Errorf("agent version not found")}}
+ task,_:=args["task"].(string);if strings.TrimSpace(task)==""{task,_=args["text"].(string)}
+ input:=map[string]string{"task":task,"text":task}
+ if v,ok:=args["url"].(string);ok{input["url"]=v}
+ if v,ok:=args["text"].(string);ok{input["text"]=v}
+ if v,ok:=args["task"].(string);ok{input["task"]=v}
+ start:=time.Now();output,runErr:=runAgent(a,input);status:="completed";if runErr!=nil{status="failed";output=runErr.Error()}
+ ex:=Execution{ID:id(),AgentID:a.ID,AgentName:a.Name,Version:a.Version,Status:status,Output:output,StartedAt:start,DurationMs:int(time.Since(start).Milliseconds())}
+ if _,e=db.Exec(`INSERT INTO executions(id,agent_id,agent_name,version,status,output,started_at,duration_ms) VALUES($1,$2,$3,$4,$5,$6,$7,$8)`,ex.ID,ex.AgentID,ex.AgentName,ex.Version,ex.Status,ex.Output,ex.StartedAt,ex.DurationMs);e!=nil{return Execution{},fmt.Errorf("could not save execution")}
+ if runErr!=nil{return ex,runErr};return ex,nil
+}
+func mcpHandler(w http.ResponseWriter,r *http.Request){
+ if r.Method=="GET"{w.Header().Set("Allow","POST");http.Error(w,"MCP Streamable HTTP endpoint: use POST",http.StatusMethodNotAllowed);return}
+ if r.Method!="POST"{w.Header().Set("Allow","POST");http.Error(w,"method not allowed",http.StatusMethodNotAllowed);return}
+ var req mcpRequest
+ dec:=json.NewDecoder(io.LimitReader(r.Body,1<<20));if e:=dec.Decode(&req);e!=nil{mcpError(w,nil,-32700,"Parse error");return}
+ if req.JSONRPC!="2.0"{mcpError(w,req.ID,-32600,"Invalid Request");return}
+ if strings.HasPrefix(req.Method,"notifications/"){w.WriteHeader(http.StatusAccepted);return}
+ switch req.Method{
+ case "initialize":
+  mcpResult(w,req.ID,map[string]any{"protocolVersion":"2025-03-26","capabilities":map[string]any{"tools":map[string]any{"listChanged":false}},"serverInfo":map[string]any{"name":"agenthub","version":"1.0.0"}})
+ case "ping":
+  mcpResult(w,req.ID,map[string]any{})
+ case "tools/list":
+  agents,e:=publishedAgents();if e!=nil{mcpError(w,req.ID,-32603,"Could not load published agents");return}
+  tools:=[]map[string]any{{"name":"agenthub_run_agent","description":"Execute a published AgentHub agent by ID. Provide agent_id and task; optionally pin a version.","inputSchema":map[string]any{"type":"object","properties":map[string]any{"agent_id":map[string]any{"type":"string","description":"Published AgentHub agent ID"},"version":map[string]any{"type":"integer","description":"Optional immutable version number"},"task":map[string]any{"type":"string","description":"Task or input for the agent"},"text":map[string]any{"type":"string","description":"Text input for agents that accept text"},"url":map[string]any{"type":"string","description":"URL input for URL health agents"}},"required":[]string{"agent_id","task"}}}}
+  for _,a:=range agents{name:="agenthub_"+slug(a.Name);if name=="agenthub_"{continue};tools=append(tools,map[string]any{"name":name,"description":a.Description+" (AgentHub published agent; ID: "+a.ID+")","inputSchema":map[string]any{"type":"object","properties":map[string]any{"task":map[string]any{"type":"string","description":"Task or input for this agent"},"text":map[string]any{"type":"string","description":"Optional text input"},"url":map[string]any{"type":"string","description":"URL input when applicable"},"version":map[string]any{"type":"integer","description":"Optional immutable version number"}},"required":[]string{"task"}}})}
+  }
+  mcpResult(w,req.ID,map[string]any{"tools":tools})
+ case "tools/call":
+  var p struct{Name string `json:"name"`;Arguments map[string]any `json:"arguments"`}
+  if e:=json.Unmarshal(req.Params,&p);e!=nil{mcpError(w,req.ID,-32602,"Invalid params");return}
+  agents,e:=publishedAgents();if e!=nil{mcpError(w,req.ID,-32603,"Could not load agents");return}
+  agentID:="";version:=0
+  if n,ok:=p.Arguments["version"].(float64);ok{version=int(n)}
+  if p.Name=="agenthub_run_agent"{agentID,_=p.Arguments["agent_id"].(string)}else{
+   for _,a:=range agents{if p.Name=="agenthub_"+slug(a.Name){agentID=a.ID;break}}
+  }
+  if agentID==""{mcpError(w,req.ID,-32602,"Unknown agent tool or missing agent_id");return}
+  allowed:=false;for _,a:=range agents{if a.ID==agentID{allowed=true;break}}
+  if !allowed{mcpError(w,req.ID,-32602,"Agent is not published or is unavailable");return}
+  ex,runErr:=executeMCPAgent(agentID,version,p.Arguments)
+  if runErr!=nil{mcpResult(w,req.ID,map[string]any{"content":[]any{map[string]any{"type":"text","text":runErr.Error()}},"isError":true});return}
+  mcpResult(w,req.ID,map[string]any{"content":[]any{map[string]any{"type":"text","text":ex.Output}},"structuredContent":map[string]any{"executionId":ex.ID,"agentId":ex.AgentID,"version":ex.Version,"status":ex.Status,"durationMs":ex.DurationMs}})
+ default:
+  mcpError(w,req.ID,-32601,"Method not found")
+ }
+}
 func main(){
  if e:=initDB();e!=nil{log.Fatalf("database initialization failed: %v",e)}
  mux:=http.NewServeMux()
+ mux.HandleFunc("/mcp",mcpHandler)
  mux.HandleFunc("/healthz",func(w http.ResponseWriter,r *http.Request){ctx,cancel:=context.WithTimeout(r.Context(),2*time.Second);defer cancel();if e:=db.PingContext(ctx);e!=nil{reply(w,503,map[string]string{"status":"error"});return};reply(w,200,map[string]any{"status":"ok","service":"agenthub-api","database":"connected"})})
  mux.HandleFunc("/api/v1/runtime/status",func(w http.ResponseWriter,r *http.Request){reply(w,200,map[string]any{"runtime":"openai-responses","provider":"openai","configured":strings.TrimSpace(os.Getenv("OPENAI_API_KEY"))!="","defaultModel":os.Getenv("OPENAI_MODEL"),"features":[]string{"agent-config","immutable-versions","versioned-execution","version-comparison"}})})
  mux.HandleFunc("/api/v1/agents",func(w http.ResponseWriter,r *http.Request){
