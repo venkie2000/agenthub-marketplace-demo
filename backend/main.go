@@ -79,7 +79,8 @@ func runAI(ctx context.Context,a Agent,task string)(string,error){
  key:=strings.TrimSpace(os.Getenv("OPENAI_API_KEY"));if key==""{return "",fmt.Errorf("OpenAI is not configured. Add OPENAI_API_KEY to Render.")}
  model:=strings.TrimSpace(a.Model);if model==""{model=strings.TrimSpace(os.Getenv("OPENAI_MODEL"))};if model==""{model="gpt-6.2-sol"}
  prompt:=strings.TrimSpace(a.SystemPrompt);if prompt==""{prompt="You are an AgentHub engineering agent. Be accurate, concise, and distinguish verified facts from recommendations."}
- payload:=map[string]any{"model":model,"store":false,"instructions":prompt,"input":task,"temperature":a.Temperature,"max_output_tokens":a.MaxTokens}
+ // Do not send temperature: newer reasoning models reject this parameter. Keep the setting in agent metadata for providers/models that support it, but omit it from the Responses request until model capability detection is implemented.
+ payload:=map[string]any{"model":model,"store":false,"instructions":prompt,"input":task,"max_output_tokens":a.MaxTokens}
  raw,_:=json.Marshal(payload);req,e:=http.NewRequestWithContext(ctx,"POST","https://api.openai.com/v1/responses",bytes.NewReader(raw));if e!=nil{return "",e};req.Header.Set("Authorization","Bearer "+key);req.Header.Set("Content-Type","application/json")
  resp,e:=(&http.Client{Timeout:65*time.Second}).Do(req);if e!=nil{return "",e};defer resp.Body.Close();data,_:=io.ReadAll(io.LimitReader(resp.Body,2<<20))
  var out struct{Output []struct{Type string `json:"type"`;Content []struct{Type string `json:"type"`;Text string `json:"text"`} `json:"content"`} `json:"output"`;Error *struct{Message string `json:"message"`} `json:"error"`}
