@@ -142,47 +142,95 @@ func executeMCPAgent(agentID string,version int,args map[string]any)(Execution,e
  if _,e=db.Exec(`INSERT INTO executions(id,agent_id,agent_name,version,status,output,started_at,duration_ms) VALUES($1,$2,$3,$4,$5,$6,$7,$8)`,ex.ID,ex.AgentID,ex.AgentName,ex.Version,ex.Status,ex.Output,ex.StartedAt,ex.DurationMs);e!=nil{return Execution{},fmt.Errorf("could not save execution")}
  if runErr!=nil{return ex,runErr};return ex,nil
 }
-func mcpHandler(w http.ResponseWriter,r *http.Request){
- expected:=strings.TrimSpace(os.Getenv("MCP_API_KEY"))
- if expected==""{http.Error(w,"MCP endpoint is not configured: MCP_API_KEY is required",http.StatusServiceUnavailable);return}
- supplied:=strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"),"Bearer "))
- if len(supplied)!=len(expected)||subtle.ConstantTimeCompare([]byte(supplied),[]byte(expected))!=1{http.Error(w,"unauthorized",http.StatusUnauthorized);return}
- if r.Method=="GET"{w.Header().Set("Allow","POST");http.Error(w,"MCP Streamable HTTP endpoint: use POST",http.StatusMethodNotAllowed);return}
- if r.Method!="POST"{w.Header().Set("Allow","POST");http.Error(w,"method not allowed",http.StatusMethodNotAllowed);return}
+func mcpHandler(w http.ResponseWriter, r *http.Request) {
+ expected := strings.TrimSpace(os.Getenv("MCP_API_KEY"))
+ if expected == "" { http.Error(w, "MCP endpoint is not configured: MCP_API_KEY is required", http.StatusServiceUnavailable); return }
+ supplied := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
+ if len(supplied) != len(expected) || subtle.ConstantTimeCompare([]byte(supplied), []byte(expected)) != 1 { http.Error(w, "unauthorized", http.StatusUnauthorized); return }
+ if r.Method != http.MethodPost { w.Header().Set("Allow", "POST"); http.Error(w, "use POST", http.StatusMethodNotAllowed); return }
  var req mcpRequest
- dec:=json.NewDecoder(io.LimitReader(r.Body,1<<20));if e:=dec.Decode(&req);e!=nil{mcpError(w,nil,-32700,"Parse error");return}
- if req.JSONRPC!="2.0"{mcpError(w,req.ID,-32600,"Invalid Request");return}
- if strings.HasPrefix(req.Method,"notifications/"){w.WriteHeader(http.StatusAccepted);return}
- switch req.Method{
+ if e := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); e != nil { mcpError(w, nil, -32700, "Parse error"); return }
+ if req.JSONRPC != "2.0" { mcpError(w, req.ID, -32600, "Invalid Request"); return }
+ if strings.HasPrefix(req.Method, "notifications/") { w.WriteHeader(http.StatusAccepted); return }
+ switch req.Method {
  case "initialize":
-  mcpResult(w,req.ID,map[string]any{"protocolVersion":"2025-03-26","capabilities":map[string]any{"tools":map[string]any{"listChanged":false}},"serverInfo":map[string]any{"name":"agenthub","version":"1.0.0"}})
+  result := map[string]any{
+   "protocolVersion": "2025-03-26",
+   "capabilities": map[string]any{"tools": map[string]any{"listChanged": false}},
+   "serverInfo": map[string]any{"name": "agenthub", "version": "1.0.0"},
+  }
+  mcpResult(w, req.ID, result)
  case "ping":
-  mcpResult(w,req.ID,map[string]any{})
+  mcpResult(w, req.ID, map[string]any{})
  case "tools/list":
-  agents,e:=publishedAgents();if e!=nil{mcpError(w,req.ID,-32603,"Could not load published agents");return}
-  tools:=[]map[string]any{{"name":"agenthub_run_agent","description":"Execute a published AgentHub agent by ID. Provide agent_id and task; optionally pin a version.","inputSchema":map[string]any{"type":"object","properties":map[string]any{"agent_id":map[string]any{"type":"string","description":"Published AgentHub agent ID"},"version":map[string]any{"type":"integer","description":"Optional immutable version number"},"task":map[string]any{"type":"string","description":"Task or input for the agent"},"text":map[string]any{"type":"string","description":"Text input for agents that accept text"},"url":map[string]any{"type":"string","description":"URL input for URL health agents"}},"required":[]string{"agent_id","task"}}}}
-  for _,a:=range agents{name:="agenthub_"+slug(a.Name);if name=="agenthub_"{continue};tools=append(tools,map[string]any{"name":name,"description":a.Description+" (AgentHub published agent; ID: "+a.ID+")","inputSchema":map[string]any{"type":"object","properties":map[string]any{"task":map[string]any{"type":"string","description":"Task or input for this agent"},"text":map[string]any{"type":"string","description":"Optional text input"},"url":map[string]any{"type":"string","description":"URL input when applicable"},"version":map[string]any{"type":"integer","description":"Optional immutable version number"}},"required":[]string{"task"}}})}
+  agents, e := publishedAgents()
+  if e != nil { mcpError(w, req.ID, -32603, "Could not load published agents"); return }
+  tools := []map[string]any{}
+  tools = append(tools, map[string]any{
+   "name": "agenthub_run_agent",
+   "description": "Execute a published AgentHub agent by ID.",
+   "inputSchema": map[string]any{
+    "type": "object",
+    "properties": map[string]any{
+     "agent_id": map[string]any{"type": "string"},
+     "version": map[string]any{"type": "integer"},
+     "task": map[string]any{"type": "string"},
+     "text": map[string]any{"type": "string"},
+     "url": map[string]any{"type": "string"},
+    },
+    "required": []string{"agent_id", "task"},
+   },
+  })
+  for _, a := range agents {
+   name := "agenthub_" + slug(a.Name)
+   if name == "agenthub_" { continue }
+   tools = append(tools, map[string]any{
+    "name": name,
+    "description": a.Description + " (AgentHub agent ID: " + a.ID + ")",
+    "inputSchema": map[string]any{
+     "type": "object",
+     "properties": map[string]any{
+      "task": map[string]any{"type": "string"},
+      "text": map[string]any{"type": "string"},
+      "url": map[string]any{"type": "string"},
+      "version": map[string]any{"type": "integer"},
+     },
+     "required": []string{"task"},
+    },
+   })
   }
-  mcpResult(w,req.ID,map[string]any{"tools":tools})
+  mcpResult(w, req.ID, map[string]any{"tools": tools})
  case "tools/call":
-  var p struct{Name string `json:"name"`;Arguments map[string]any `json:"arguments"`}
-  if e:=json.Unmarshal(req.Params,&p);e!=nil{mcpError(w,req.ID,-32602,"Invalid params");return}
-  agents,e:=publishedAgents();if e!=nil{mcpError(w,req.ID,-32603,"Could not load agents");return}
-  agentID:="";version:=0
-  if n,ok:=p.Arguments["version"].(float64);ok{version=int(n)}
-  if p.Name=="agenthub_run_agent"{agentID,_=p.Arguments["agent_id"].(string)}else{
-   for _,a:=range agents{if p.Name=="agenthub_"+slug(a.Name){agentID=a.ID;break}}
+  var p struct {
+   Name string `json:"name"`
+   Arguments map[string]any `json:"arguments"`
   }
-  if agentID==""{mcpError(w,req.ID,-32602,"Unknown agent tool or missing agent_id");return}
-  allowed:=false;for _,a:=range agents{if a.ID==agentID{allowed=true;break}}
-  if !allowed{mcpError(w,req.ID,-32602,"Agent is not published or is unavailable");return}
-  ex,runErr:=executeMCPAgent(agentID,version,p.Arguments)
-  if runErr!=nil{mcpResult(w,req.ID,map[string]any{"content":[]any{map[string]any{"type":"text","text":runErr.Error()}},"isError":true});return}
-  mcpResult(w,req.ID,map[string]any{"content":[]any{map[string]any{"type":"text","text":ex.Output}},"structuredContent":map[string]any{"executionId":ex.ID,"agentId":ex.AgentID,"version":ex.Version,"status":ex.Status,"durationMs":ex.DurationMs}})
+  if e := json.Unmarshal(req.Params, &p); e != nil { mcpError(w, req.ID, -32602, "Invalid params"); return }
+  agents, e := publishedAgents()
+  if e != nil { mcpError(w, req.ID, -32603, "Could not load agents"); return }
+  agentID := ""
+  version := 0
+  if n, ok := p.Arguments["version"].(float64); ok { version = int(n) }
+  if p.Name == "agenthub_run_agent" { agentID, _ = p.Arguments["agent_id"].(string) } else {
+   for _, a := range agents { if p.Name == "agenthub_"+slug(a.Name) { agentID = a.ID; break } }
+  }
+  allowed := false
+  for _, a := range agents { if a.ID == agentID { allowed = true; break } }
+  if !allowed { mcpError(w, req.ID, -32602, "Unknown or unpublished agent"); return }
+  ex, runErr := executeMCPAgent(agentID, version, p.Arguments)
+  if runErr != nil {
+   mcpResult(w, req.ID, map[string]any{"content": []any{map[string]any{"type": "text", "text": runErr.Error()}}, "isError": true})
+   return
+  }
+  mcpResult(w, req.ID, map[string]any{
+   "content": []any{map[string]any{"type": "text", "text": ex.Output}},
+   "structuredContent": map[string]any{"executionId": ex.ID, "agentId": ex.AgentID, "version": ex.Version, "status": ex.Status, "durationMs": ex.DurationMs},
+  })
  default:
-  mcpError(w,req.ID,-32601,"Method not found")
+  mcpError(w, req.ID, -32601, "Method not found")
  }
 }
+
 func main(){
  if e:=initDB();e!=nil{log.Fatalf("database initialization failed: %v",e)}
  mux:=http.NewServeMux()
