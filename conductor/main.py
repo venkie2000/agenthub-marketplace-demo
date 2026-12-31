@@ -196,7 +196,23 @@ async def deep_agent_run(req: DeepAgentRunRequest, authorization: str | None = H
         answer = getattr(final_message, "content", str(final_message)) if final_message else "No response generated."
         if not isinstance(answer, str):
             answer = json.dumps(answer, ensure_ascii=False, default=str)
-        return {"runtime": "deepagents", "thread_id": thread_id, "status": "completed", "answer": answer, "execution_scope": "analysis_and_planning_only"}
+        trace = []
+        for index, message in enumerate(messages):
+            role = message.__class__.__name__
+            item = {"step": index + 1, "message_type": role}
+            name = getattr(message, "name", None)
+            if name:
+                item["name"] = name
+            tool_calls = getattr(message, "tool_calls", None) or []
+            if tool_calls:
+                item["tool_calls"] = [{"name": call.get("name", "tool"), "args": call.get("args", {})} for call in tool_calls]
+            content = getattr(message, "content", "")
+            if isinstance(content, str) and content:
+                item["content_preview"] = content[:1200]
+            elif content:
+                item["content_preview"] = str(content)[:1200]
+            trace.append(item)
+        return {"runtime": "deepagents", "thread_id": thread_id, "status": "completed", "answer": answer, "execution_trace": trace, "execution_scope": "analysis_and_planning_only"}
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Deep Agent execution failed: {exc}")
 
