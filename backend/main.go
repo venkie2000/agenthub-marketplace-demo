@@ -365,7 +365,7 @@ func main(){
  mux.HandleFunc("/api/v1/conductor/",func(w http.ResponseWriter,r *http.Request){
   suffix:=strings.TrimPrefix(r.URL.Path,"/api/v1/conductor/")
   isRunLookup:=r.Method=="GET"&&strings.HasPrefix(suffix,"runs/")&&len(strings.TrimPrefix(suffix,"runs/"))>0
-  if r.Method!="POST"&&!isRunLookup{reply(w,405,map[string]string{"error":"method not allowed"});return}
+  if r.Method!="POST"&&!isRunLookup&&!(r.Method=="GET"&&suffix=="deep-agent/status"){reply(w,405,map[string]string{"error":"method not allowed"});return}
   isDeepAgentStatus:=r.Method=="GET"&&suffix=="deep-agent/status"
   isDeepAgentRun:=r.Method=="POST"&&suffix=="deep-agent/run"
   if !isRunLookup&&!isDeepAgentStatus&&!isDeepAgentRun&&suffix!="run"&&suffix!="resume"&&suffix!="stream"{reply(w,404,map[string]string{"error":"route not found"});return}
