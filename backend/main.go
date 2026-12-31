@@ -2,6 +2,7 @@ package main
 
 import (
  "bytes"
+ "bufio"
  "context"
  "crypto/rand"
  "crypto/subtle"
@@ -60,6 +61,7 @@ func initDB() error {
  `CREATE TABLE IF NOT EXISTS workflow_runs(id TEXT PRIMARY KEY,workflow_id TEXT NOT NULL REFERENCES workflows(id),status TEXT NOT NULL,task TEXT NOT NULL,thread_id TEXT NOT NULL DEFAULT '',result JSONB NOT NULL DEFAULT '{}'::jsonb,created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW())`,
  `CREATE TABLE IF NOT EXISTS webhook_events(event_id TEXT PRIMARY KEY,event_type TEXT NOT NULL,workflow_run_id TEXT NOT NULL,received_at TIMESTAMPTZ NOT NULL DEFAULT NOW())`,
  `CREATE TABLE IF NOT EXISTS deep_agent_runs(id TEXT PRIMARY KEY,thread_id TEXT NOT NULL DEFAULT '',task TEXT NOT NULL,context JSONB NOT NULL DEFAULT '{}'::jsonb,status TEXT NOT NULL,result JSONB NOT NULL DEFAULT '{}'::jsonb,created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())`,
+ `CREATE TABLE IF NOT EXISTS deep_agent_events(id BIGSERIAL PRIMARY KEY,run_id TEXT NOT NULL REFERENCES deep_agent_runs(id) ON DELETE CASCADE,thread_id TEXT NOT NULL DEFAULT '',event_type TEXT NOT NULL,payload JSONB NOT NULL DEFAULT '{}'::jsonb,created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())`,
  }
  for _,q:=range stmts{if _,e=db.ExecContext(ctx,q);e!=nil{return e}}
  _,e=db.ExecContext(ctx,`INSERT INTO workflows(id,name,description,template_key,definition) VALUES('system-pipeline-failure-investigator','Pipeline Failure Investigator','Automatically investigate failed GitLab pipelines.','pipeline_failure','{"version":1,"trigger":"gitlab_pipeline_failed","taskTemplate":"Investigate a failed CI/CD pipeline using the supplied GitLab pipeline metadata. Identify likely root cause, evidence, and recommended fix. Do not claim access to logs unless provided."}'::jsonb) ON CONFLICT(id) DO NOTHING`);if e!=nil{return e}
@@ -373,6 +375,12 @@ func main(){
    var result any;_=json.Unmarshal(raw,&result);out=append(out,map[string]any{"id":rid,"thread_id":thread,"task":task,"status":status,"result":result,"created_at":created})
   };reply(w,200,map[string]any{"runs":out,"total":len(out)})
  })
+ mux.HandleFunc("/api/v1/deep-agent/runs/events/",func(w http.ResponseWriter,r *http.Request){
+  if r.Method!="GET"{reply(w,405,map[string]string{"error":"method not allowed"});return}
+  rid:=strings.TrimSpace(strings.TrimPrefix(r.URL.Path,"/api/v1/deep-agent/runs/events/"));if rid==""||strings.Contains(rid,"/"){reply(w,400,map[string]string{"error":"invalid run id"});return}
+  rows,e:=db.QueryContext(r.Context(),"SELECT id,thread_id,event_type,payload,created_at FROM deep_agent_events WHERE run_id=$1 ORDER BY id ASC",rid);if e!=nil{reply(w,500,map[string]string{"error":"could not load execution events"});return};defer rows.Close()
+  out:=[]map[string]any{};for rows.Next(){var idv int64;var thread,kind string;var raw []byte;var created time.Time;if e=rows.Scan(&idv,&thread,&kind,&raw,&created);e!=nil{reply(w,500,map[string]string{"error":"could not read execution events"});return};var payload any;_=json.Unmarshal(raw,&payload);out=append(out,map[string]any{"id":idv,"thread_id":thread,"event":kind,"payload":payload,"created_at":created})};reply(w,200,map[string]any{"events":out,"total":len(out)})
+ })
  mux.HandleFunc("/api/v1/deep-agent/runs/",func(w http.ResponseWriter,r *http.Request){
   if r.Method!="GET"{reply(w,405,map[string]string{"error":"method not allowed"});return}
   rid:=strings.TrimSpace(strings.TrimPrefix(r.URL.Path,"/api/v1/deep-agent/runs/"));if rid==""||strings.Contains(rid,"/"){reply(w,400,map[string]string{"error":"invalid run id"});return}
@@ -399,7 +407,13 @@ func main(){
   req.Header.Set("Content-Type","application/json")
   if token:=strings.TrimSpace(os.Getenv("CONDUCTOR_API_KEY"));token!=""{req.Header.Set("Authorization","Bearer "+token)}
   resp,e:=(&http.Client{Timeout:5*time.Minute}).Do(req);if e!=nil{reply(w,502,map[string]string{"error":"LangGraph conductor unavailable"});return};defer resp.Body.Close()
-  if suffix=="stream"||isDeepAgentStream{w.Header().Set("Content-Type","text/event-stream");w.Header().Set("Cache-Control","no-cache");w.WriteHeader(resp.StatusCode);flusher,_:=w.(http.Flusher);buf:=make([]byte,4096);for{n,readErr:=resp.Body.Read(buf);if n>0{_,_=w.Write(buf[:n]);if flusher!=nil{flusher.Flush()}};if readErr!=nil{break}};return}
+  if suffix=="stream"||isDeepAgentStream{
+w.Header().Set("Content-Type","text/event-stream");w.Header().Set("Cache-Control","no-cache");w.Header().Set("X-Accel-Buffering","no");w.WriteHeader(resp.StatusCode)
+flusher,_:=w.(http.Flusher);reader:=bufio.NewReader(resp.Body);runID:="";threadID:="";eventName:="message";dataLines:=[]string{}
+flushEvent:=func(){if !isDeepAgentStream||len(dataLines)==0{return};raw:=[]byte(strings.Join(dataLines,"\\n"));var payload map[string]any;_=json.Unmarshal(raw,&payload)
+if eventName=="started"{threadID,_=payload["thread_id"].(string);runID=id();var input struct{Task string `json:"task"`;Context json.RawMessage `json:"context"`};_=json.Unmarshal(body,&input);if len(input.Context)==0||string(input.Context)=="null"{input.Context=[]byte("{}")};_,_=db.ExecContext(r.Context(),"INSERT INTO deep_agent_runs(id,thread_id,task,context,status) VALUES($1,$2,$3,$4,$5)",runID,threadID,input.Task,input.Context,"running")}
+if runID!=""{_,_=db.ExecContext(r.Context(),"INSERT INTO deep_agent_events(run_id,thread_id,event_type,payload) VALUES($1,$2,$3,$4)",runID,threadID,eventName,raw);if eventName=="completed"{_,_=db.ExecContext(r.Context(),"UPDATE deep_agent_runs SET status=$2,result=$3 WHERE id=$1",runID,"completed",raw)};if eventName=="error"{_,_=db.ExecContext(r.Context(),"UPDATE deep_agent_runs SET status=$2,result=$3 WHERE id=$1",runID,"failed",raw)}}}
+for{line,readErr:=reader.ReadString(10);if len(line)>0{_,_=io.WriteString(w,line);if flusher!=nil{flusher.Flush()};trimmed:=strings.TrimRight(line,"\\r\\n");if trimmed==""{flushEvent();eventName="message";dataLines=nil}else if strings.HasPrefix(trimmed,"event:"){eventName=strings.TrimSpace(strings.TrimPrefix(trimmed,"event:"))}else if strings.HasPrefix(trimmed,"data:"){dataLines=append(dataLines,strings.TrimSpace(strings.TrimPrefix(trimmed,"data:")))}};if readErr!=nil{break}};return}
   data,e:=io.ReadAll(io.LimitReader(resp.Body,4<<20));if e!=nil{reply(w,502,map[string]string{"error":"could not read conductor response"});return}
   if isDeepAgentRun {
    var input struct { Task string `json:"task"`; Context json.RawMessage `json:"context"` }
