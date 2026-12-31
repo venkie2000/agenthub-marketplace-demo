@@ -275,6 +275,35 @@ async def deep_agent_stream(req: DeepAgentRunRequest, authorization: str | None 
     return StreamingResponse(events(), media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
+
+@app.post("/deep-agent/continue")
+async def deep_agent_continue(req: dict[str, Any], authorization: str | None = Header(default=None)):
+    auth(authorization)
+    global deep_agent_runtime
+    thread_id = str(req.get("thread_id", "")).strip()
+    task = str(req.get("task", "")).strip()
+    if not thread_id or len(task) < 5:
+        raise HTTPException(status_code=400, detail="thread_id and a task of at least 5 characters are required")
+    if deep_agent_runtime is None:
+        try:
+            deep_agent_runtime = build_deep_agent()
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=f"Deep Agent runtime unavailable: {exc}")
+    config = {"configurable": {"thread_id": thread_id}}
+    try:
+        result = await deep_agent_runtime.ainvoke(
+            {"messages": [{"role": "user", "content": task}]}, config=config
+        )
+        messages = result.get("messages", [])
+        last = messages[-1] if messages else None
+        answer = getattr(last, "content", str(last)) if last else "No response generated."
+        if not isinstance(answer, str):
+            answer = json.dumps(answer, ensure_ascii=False, default=str)
+        return {"runtime": "deepagents", "thread_id": thread_id, "status": "continued",
+                "answer": answer, "execution_scope": "analysis_and_planning_only"}
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Could not continue Deep Agent thread: {exc}")
+
 @app.get("/auth-check")
 async def auth_check(authorization: str | None = Header(default=None)):
     auth(authorization)
