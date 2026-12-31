@@ -388,7 +388,8 @@ func main(){
   if r.Method!="POST"&&!isRunLookup&&!(r.Method=="GET"&&suffix=="deep-agent/status"){reply(w,405,map[string]string{"error":"method not allowed"});return}
   isDeepAgentStatus:=r.Method=="GET"&&suffix=="deep-agent/status"
   isDeepAgentRun:=r.Method=="POST"&&suffix=="deep-agent/run"
-  if !isRunLookup&&!isDeepAgentStatus&&!isDeepAgentRun&&suffix!="run"&&suffix!="resume"&&suffix!="stream"{reply(w,404,map[string]string{"error":"route not found"});return}
+  isDeepAgentStream:=r.Method=="POST"&&suffix=="deep-agent/stream"
+  if !isRunLookup&&!isDeepAgentStatus&&!isDeepAgentRun&&!isDeepAgentStream&&suffix!="run"&&suffix!="resume"&&suffix!="stream"{reply(w,404,map[string]string{"error":"route not found"});return}
   target:=strings.TrimRight(strings.TrimSpace(os.Getenv("CONDUCTOR_URL")),"/")
   if target==""{reply(w,503,map[string]string{"error":"LangGraph conductor is not configured"});return}
   body,e:=io.ReadAll(io.LimitReader(r.Body,1<<20));if e!=nil{reply(w,400,map[string]string{"error":"could not read request"});return}
@@ -397,7 +398,7 @@ func main(){
   req.Header.Set("Content-Type","application/json")
   if token:=strings.TrimSpace(os.Getenv("CONDUCTOR_API_KEY"));token!=""{req.Header.Set("Authorization","Bearer "+token)}
   resp,e:=(&http.Client{Timeout:5*time.Minute}).Do(req);if e!=nil{reply(w,502,map[string]string{"error":"LangGraph conductor unavailable"});return};defer resp.Body.Close()
-  if suffix=="stream"{w.Header().Set("Content-Type","text/event-stream");w.Header().Set("Cache-Control","no-cache");w.WriteHeader(resp.StatusCode);flusher,_:=w.(http.Flusher);buf:=make([]byte,4096);for{n,readErr:=resp.Body.Read(buf);if n>0{_,_=w.Write(buf[:n]);if flusher!=nil{flusher.Flush()}};if readErr!=nil{break}};return}
+  if suffix=="stream"||isDeepAgentStream{w.Header().Set("Content-Type","text/event-stream");w.Header().Set("Cache-Control","no-cache");w.WriteHeader(resp.StatusCode);flusher,_:=w.(http.Flusher);buf:=make([]byte,4096);for{n,readErr:=resp.Body.Read(buf);if n>0{_,_=w.Write(buf[:n]);if flusher!=nil{flusher.Flush()}};if readErr!=nil{break}};return}
   data,e:=io.ReadAll(io.LimitReader(resp.Body,4<<20));if e!=nil{reply(w,502,map[string]string{"error":"could not read conductor response"});return}
   if isDeepAgentRun {
    var input struct { Task string `json:"task"`; Context json.RawMessage `json:"context"` }
