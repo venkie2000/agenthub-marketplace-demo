@@ -389,7 +389,8 @@ func main(){
   isDeepAgentStatus:=r.Method=="GET"&&suffix=="deep-agent/status"
   isDeepAgentRun:=r.Method=="POST"&&suffix=="deep-agent/run"
   isDeepAgentStream:=r.Method=="POST"&&suffix=="deep-agent/stream"
-  if !isRunLookup&&!isDeepAgentStatus&&!isDeepAgentRun&&!isDeepAgentStream&&suffix!="run"&&suffix!="resume"&&suffix!="stream"{reply(w,404,map[string]string{"error":"route not found"});return}
+  isDeepAgentContinue:=r.Method=="POST"&&suffix=="deep-agent/continue"
+  if !isRunLookup&&!isDeepAgentStatus&&!isDeepAgentRun&&!isDeepAgentStream&&!isDeepAgentContinue&&suffix!="run"&&suffix!="resume"&&suffix!="stream"{reply(w,404,map[string]string{"error":"route not found"});return}
   target:=strings.TrimRight(strings.TrimSpace(os.Getenv("CONDUCTOR_URL")),"/")
   if target==""{reply(w,503,map[string]string{"error":"LangGraph conductor is not configured"});return}
   body,e:=io.ReadAll(io.LimitReader(r.Body,1<<20));if e!=nil{reply(w,400,map[string]string{"error":"could not read request"});return}
