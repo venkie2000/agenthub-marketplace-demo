@@ -366,7 +366,9 @@ func main(){
   suffix:=strings.TrimPrefix(r.URL.Path,"/api/v1/conductor/")
   isRunLookup:=r.Method=="GET"&&strings.HasPrefix(suffix,"runs/")&&len(strings.TrimPrefix(suffix,"runs/"))>0
   if r.Method!="POST"&&!isRunLookup{reply(w,405,map[string]string{"error":"method not allowed"});return}
-  if !isRunLookup&&suffix!="run"&&suffix!="resume"&&suffix!="stream"{reply(w,404,map[string]string{"error":"route not found"});return}
+  isDeepAgentStatus:=r.Method=="GET"&&suffix=="deep-agent/status"
+  isDeepAgentRun:=r.Method=="POST"&&suffix=="deep-agent/run"
+  if !isRunLookup&&!isDeepAgentStatus&&!isDeepAgentRun&&suffix!="run"&&suffix!="resume"&&suffix!="stream"{reply(w,404,map[string]string{"error":"route not found"});return}
   target:=strings.TrimRight(strings.TrimSpace(os.Getenv("CONDUCTOR_URL")),"/")
   if target==""{reply(w,503,map[string]string{"error":"LangGraph conductor is not configured"});return}
   body,e:=io.ReadAll(io.LimitReader(r.Body,1<<20));if e!=nil{reply(w,400,map[string]string{"error":"could not read request"});return}
