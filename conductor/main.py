@@ -9,6 +9,7 @@ from langgraph.types import interrupt, Command
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langchain_openai import ChatOpenAI
+from deepagents import create_deep_agent
 
 AGENTHUB_API = os.getenv("AGENTHUB_API", "https://agenthub-api-gaiw.onrender.com").rstrip("/")
 OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4.1-mini")
@@ -18,11 +19,16 @@ app = FastAPI(title="AgentHub LangGraph Conductor", version="0.2.0")
 checkpointer = None
 checkpointer_context = None
 conductor = None
+deep_agent_runtime = None
 
 class RunRequest(BaseModel):
     task: str = Field(min_length=5, max_length=12000)
     mode: str = Field(default="guide", pattern="^(just|guide|control)$")
     context: dict[str, Any] = Field(default_factory=dict)
+class DeepAgentRunRequest(BaseModel):
+    task: str = Field(min_length=5, max_length=12000)
+    context: dict[str, Any] = Field(default_factory=dict)
+
 class ResumeRequest(BaseModel):
     thread_id: str
     approved: bool
@@ -143,10 +149,56 @@ async def startup():
     conductor=build_graph()
     app.state.checkpoint_backend=checkpoint_backend
 
+def build_deep_agent():
+    model_name = os.getenv('OPENAI_MODEL', 'gpt-4.1-mini').strip()
+    return create_deep_agent(
+        model=f'openai:{model_name}',
+        system_prompt=('You are AgentHub Engineering Supervisor. Plan engineering work, delegate to specialists, and ground conclusions in supplied evidence. Never claim access to Jira, GitLab, Confluence, Datadog, Shipit or repositories unless a connected tool or supplied context provides evidence. This runtime is analysis and planning only; do not claim to create branches, merge requests, deploy or change infrastructure.'),
+        subagents=[
+            {'name':'jira-analyst','description':'Analyse Jira tickets, customer reports and acceptance criteria.','system_prompt':'Extract the problem, expected behaviour, acceptance criteria, risks and unanswered questions. Do not invent ticket facts.'},
+            {'name':'repository-explorer','description':'Analyse repository structure and source excerpts supplied in context.','system_prompt':'Identify likely components, files, call paths and evidence. Never claim to have searched a repository unless its contents are supplied.'},
+            {'name':'architecture-advisor','description':'Assess architecture, dependencies and change impact.','system_prompt':'Map known components and dependencies, distinguish evidence from assumptions, and highlight risks.'},
+            {'name':'test-strategist','description':'Create test scenarios, edge cases and validation plans.','system_prompt':'Produce unit, integration and regression scenarios tied to acceptance criteria.'}
+        ],
+        skills=['/app/skills/engineering'],
+        checkpointer=checkpointer,
+        name='agenthub-engineering-supervisor'
+    )
+
 @app.on_event("shutdown")
 async def shutdown():
     if checkpointer_context is not None:
         await checkpointer_context.__aexit__(None,None,None)
+
+@app.get("/deep-agent/status")
+async def deep_agent_status(authorization: str | None = Header(default=None)):
+    auth(authorization)
+    return {"available": True, "framework": "deepagents", "subagents": ["jira-analyst", "repository-explorer", "architecture-advisor", "test-strategist"], "skills": ["engineering"], "checkpoint": getattr(app.state, "checkpoint_backend", "unknown"), "execution_scope": "analysis_and_planning_only"}
+
+@app.post("/deep-agent/run")
+async def deep_agent_run(req: DeepAgentRunRequest, authorization: str | None = Header(default=None)):
+    auth(authorization)
+    global deep_agent_runtime
+    if deep_agent_runtime is None:
+        try:
+            deep_agent_runtime = build_deep_agent()
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=f"Deep Agent runtime unavailable: {exc}")
+    thread_id = str(uuid.uuid4())
+    config = {"configurable": {"thread_id": thread_id}}
+    prompt = req.task
+    if req.context:
+        prompt += "\\n\\nDeveloper context (supplied evidence, not independently verified):\\n" + json.dumps(req.context, ensure_ascii=False)
+    try:
+        result = await deep_agent_runtime.ainvoke({"messages": [{"role": "user", "content": prompt}]}, config=config)
+        messages = result.get("messages", [])
+        final_message = messages[-1] if messages else None
+        answer = getattr(final_message, "content", str(final_message)) if final_message else "No response generated."
+        if not isinstance(answer, str):
+            answer = json.dumps(answer, ensure_ascii=False, default=str)
+        return {"runtime": "deepagents", "thread_id": thread_id, "status": "completed", "answer": answer, "execution_scope": "analysis_and_planning_only"}
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Deep Agent execution failed: {exc}")
 
 @app.get("/auth-check")
 async def auth_check(authorization: str | None = Header(default=None)):
