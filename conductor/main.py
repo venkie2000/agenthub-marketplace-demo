@@ -216,6 +216,65 @@ async def deep_agent_run(req: DeepAgentRunRequest, authorization: str | None = H
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Deep Agent execution failed: {exc}")
 
+
+@app.post("/deep-agent/stream")
+async def deep_agent_stream(req: DeepAgentRunRequest, authorization: str | None = Header(default=None)):
+    auth(authorization)
+    global deep_agent_runtime
+    if deep_agent_runtime is None:
+        try:
+            deep_agent_runtime = build_deep_agent()
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=f"Deep Agent runtime unavailable: {exc}")
+    thread_id = str(uuid.uuid4())
+    config = {"configurable": {"thread_id": thread_id}}
+    prompt = req.task
+    if req.context:
+        prompt += "\\n\\nDeveloper context (supplied evidence, not independently verified):\\n" + json.dumps(req.context, ensure_ascii=False)
+
+    async def events():
+        yield "event: started\\ndata: " + json.dumps({"thread_id": thread_id, "runtime": "deepagents"}) + "\\n\\n"
+        try:
+            async for event in deep_agent_runtime.astream_events(
+                {"messages": [{"role": "user", "content": prompt}]},
+                config=config, version="v2"
+            ):
+                kind = event.get("event", "")
+                data = {"event": kind, "name": event.get("name", ""),
+                        "run_id": str(event.get("run_id", "")),
+                        "parent_ids": [str(x) for x in event.get("parent_ids", [])]}
+                if kind.endswith("_start"):
+                    payload = event.get("data", {}).get("input", {})
+                    if isinstance(payload, dict):
+                        messages = payload.get("messages", [])
+                        if messages:
+                            data["input_preview"] = str(messages[-1])[:500]
+                elif kind.endswith("_end"):
+                    output = event.get("data", {}).get("output", {})
+                    if isinstance(output, dict):
+                        messages = output.get("messages", [])
+                        if messages:
+                            last = messages[-1]
+                            data["output_preview"] = str(getattr(last, "content", last))[:700]
+                    elif output is not None:
+                        data["output_preview"] = str(output)[:700]
+                if kind in ("on_chain_start", "on_chain_end", "on_tool_start", "on_tool_end",
+                            "on_chat_model_start", "on_chat_model_end", "on_chain_error", "on_tool_error"):
+                    yield "event: runtime\\ndata: " + json.dumps(data, ensure_ascii=False, default=str) + "\\n\\n"
+            snapshot = await deep_agent_runtime.aget_state(config)
+            messages = snapshot.values.get("messages", [])
+            last = messages[-1] if messages else None
+            answer = getattr(last, "content", str(last)) if last else "No response generated."
+            if not isinstance(answer, str):
+                answer = json.dumps(answer, ensure_ascii=False, default=str)
+            yield "event: completed\\ndata: " + json.dumps({"thread_id": thread_id, "status": "completed",
+                "answer": answer, "execution_scope": "analysis_and_planning_only"}, ensure_ascii=False) + "\\n\\n"
+        except Exception as exc:
+            yield "event: error\\ndata: " + json.dumps({"thread_id": thread_id, "error": str(exc)}) + "\\n\\n"
+
+    return StreamingResponse(events(), media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
 @app.get("/auth-check")
 async def auth_check(authorization: str | None = Header(default=None)):
     auth(authorization)
